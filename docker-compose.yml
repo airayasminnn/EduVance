@@ -1,0 +1,85 @@
+version: '3.8'
+
+services:
+  # 1. Basis Data PostgreSQL 16
+  postgres:
+    image: postgres:16-alpine
+    container_name: eduvance_postgres
+    restart: always
+    environment:
+      POSTGRES_USER: eduvance
+      POSTGRES_PASSWORD: eduvance_secret
+      POSTGRES_DB: eduvance_lms
+      TZ: Asia/Jakarta
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./backend/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U eduvance -d eduvance_lms"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - eduvance_network
+
+  # 2. Backend Golang REST API
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: eduvance_backend
+    restart: always
+    environment:
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_USER: eduvance
+      DB_PASSWORD: eduvance_secret
+      DB_NAME: eduvance_lms
+      PORT: 8080
+      TZ: Asia/Jakarta
+    ports:
+      - "8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - eduvance_network
+
+  # 3. Frontend React SPA
+  frontend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: eduvance_frontend
+    restart: always
+    ports:
+      - "3000:80"
+    depends_on:
+      - backend
+    networks:
+      - eduvance_network
+
+  # 4. Optional: pgAdmin 4 GUI Web Client untuk melihat database PostgreSQL di Windows
+  pgadmin:
+    image: dpage/pgadmin4:latest
+    container_name: eduvance_pgadmin
+    restart: unless-stopped
+    environment:
+      PGADMIN_DEFAULT_EMAIL: admin@eduvance.sch.id
+      PGADMIN_DEFAULT_PASSWORD: admin_secret_pass
+    ports:
+      - "5050:80"
+    depends_on:
+      - postgres
+    networks:
+      - eduvance_network
+
+volumes:
+  pgdata:
+    driver: local
+
+networks:
+  eduvance_network:
+    driver: bridge

@@ -1,0 +1,90 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --font-heading: 'Poppins', system-ui, -apple-system, sans-serif;
+    --font-body: 'Inter', system-ui, -apple-system, sans-serif;
+
+    /* SchoolHub Deep Rose & White Palette */
+    --color-primary: #970747;
+    --color-primary-hover: #7D063B;
+    --color-primary-light: #F7E5ED;
+    --color-secondary: #FFFFFF;
+    --color-bg: #FFFFFF;
+    --color-surface: #FFFFFF;
+    --color-surface-subtle: #FDF9FB;
+    --color-accent: #970747;
+    --color-text: #29212A;
+    --color-text-secondary: #756A73;
+    --color-border: #E9D8E0;
+    --color-border-subtle: #F3EAEF;
+    --color-success: #39845A;
+    --color-warning: #C58A24;
+    --color-error: #C43D52;
+  }
+
+  .dark {
+    /* Dark Mode (Deep Plum / Dark Wine with Elegant Rose Accents) */
+    --color-primary: #E2568D;
+    --color-primary-hover: #F27BAE;
+    --color-primary-light: #351C29;
+    --color-secondary: #251A20;
+    --color-bg: #181115;
+    --color-surface: #251A20;
+    --color-surface-subtle: #302129;
+    --color-accent: #E2568D;
+    --color-text: #FCF6F9;
+    --color-text-secondary: #C5B4BF;
+    --color-border: #442E3B;
+    --color-border-subtle: #36242F;
+    --color-success: #4E9A6F;
+    --color-warning: #D99B35;
+    --color-error: #D45468;
+  }
+
+  body {
+    font-family: var(--font-body);
+    background-color: var(--color-bg);
+    color: var(--color-text);
+    -webkit-font-smoothing: antialiased;
+  }
+
+  h1, h2, h3, h4, h5, h6 {
+    font-family: var(--font-heading);
+    color: var(--color-text);
+  }
+
+  ::selection {
+    background-color: #F7E5ED;
+    color: #970747;
+  }
+  .dark ::selection {
+    background-color: #970747;
+    color: #FCF6F9;
+  }
+}
+
+/* Custom scrollbar matching elegant rose & white theme */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: #E9D8E0;
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #D5BDC9;
+}
+.dark ::-webkit-scrollbar-thumb {
+  background: #442E3B;
+}
+.dark ::-webkit-scrollbar-thumb:hover {
+  background: #5A3F4F;
+}
+

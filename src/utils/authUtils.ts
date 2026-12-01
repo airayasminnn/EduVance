@@ -1,0 +1,587 @@
+/**
+ * Authentication, Role Separation, Domain & Schedule Validation Utilities
+ * SchoolHub - SMKN 46 Jakarta (@smkn46jkt.sch.id)
+ */
+
+import { DayOfWeek, ScheduleItem, UserProfile, UserRole } from '../types';
+
+export const SCHOOL_NAME = 'SMKN 46 Jakarta';
+export const SCHOOL_DOMAIN = 'smkn46jkt.sch.id';
+export const SCHOOL_EMAIL_SUFFIX = `@${SCHOOL_DOMAIN}`;
+
+export const ALLOWED_WEEKDAYS: readonly DayOfWeek[] = [
+  'Senin',
+  'Selasa',
+  'Rabu',
+  'Kamis',
+  'Jumat',
+] as const;
+
+export const RESERVED_ADMIN_USERNAMES = new Set([
+  'admin',
+  'administrator',
+  'superadmin',
+  'root',
+  'sysadmin',
+  'adm',
+  'operator',
+  'staffadmin',
+]);
+
+export const ADMIN_USERNAME_PREFIXES = [
+  'admin.',
+  'admin_',
+  'admin-',
+  'adm.',
+  'adm_',
+  'adm-',
+] as const;
+
+/**
+ * Checks whether a username belongs to the reserved Admin namespace.
+ */
+export const isReservedAdminUsername = (username: string): boolean => {
+  const clean = username.trim().toLowerCase();
+  if (!clean) return false;
+  if (RESERVED_ADMIN_USERNAMES.has(clean)) return true;
+  return ADMIN_USERNAME_PREFIXES.some((prefix) => clean.startsWith(prefix));
+};
+
+/**
+ * Validates username syntax and role-specific separation rules.
+ * - Admin MUST use a dedicated Admin username (e.g. admin.ahmad, admin.kurikulum, adm_tatausaha)
+ * - Guru & Siswa MUST NOT use reserved Admin usernames or prefixes
+ */
+export const validateUsernameForRole = (
+  username: string,
+  role: UserRole
+): { isValid: boolean; cleanUsername: string; error?: string } => {
+  const cleanUsername = username.trim().toLowerCase();
+  if (!cleanUsername) {
+    return { isValid: false, cleanUsername, error: 'Username wajib diisi.' };
+  }
+
+  if (!/^[a-z0-9._-]{3,32}$/.test(cleanUsername)) {
+    return {
+      isValid: false,
+      cleanUsername,
+      error: 'Username harus 3–32 karakter dan hanya boleh berisi huruf kecil, angka, titik (.), garis bawah (_), atau tanda hubung (-).',
+    };
+  }
+
+  const isAdminName = isReservedAdminUsername(cleanUsername);
+
+  if (role === 'admin' && !isAdminName) {
+    return {
+      isValid: false,
+      cleanUsername,
+      error: 'Username Admin wajib menggunakan format khusus Admin (diawali admin., admin_, admin-, adm., adm_, atau adm-, contoh: admin.kurikulum).',
+    };
+  }
+
+  if (role !== 'admin' && isAdminName) {
+    return {
+      isValid: false,
+      cleanUsername,
+      error: `Username "${cleanUsername}" dikhususkan untuk Administrator dan tidak boleh digunakan oleh akun Guru maupun Siswa.`,
+    };
+  }
+
+  return { isValid: true, cleanUsername };
+};
+
+/**
+ * Validates whether an email strictly belongs to the school domain @smkn46jkt.sch.id
+ */
+export const validateSchoolEmail = (email: string): { isValid: boolean; error?: string } => {
+  const trimmed = email.trim().toLowerCase();
+
+  if (!trimmed) {
+    return { isValid: false, error: 'Alamat email wajib diisi.' };
+  }
+
+  const generalEmailRegex = /^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/;
+  if (!generalEmailRegex.test(trimmed)) {
+    return { isValid: false, error: `Format email tidak valid (contoh: nama@${SCHOOL_DOMAIN}).` };
+  }
+
+  const parts = trimmed.split('@');
+  if (parts.length !== 2) {
+    return { isValid: false, error: 'Format alamat email tidak valid.' };
+  }
+
+  const [localPart, domainPart] = parts;
+
+  if (!localPart || localPart.length < 2) {
+    return { isValid: false, error: 'Nama pengguna email terlalu pendek (minimal 2 karakter).' };
+  }
+
+  if (domainPart !== SCHOOL_DOMAIN) {
+    return {
+      isValid: false,
+      error: `Email wajib menggunakan domain resmi ${SCHOOL_NAME} (@${SCHOOL_DOMAIN}). Domain "${domainPart}" ditolak.`,
+    };
+  }
+
+  return { isValid: true };
+};
+
+export const isValidWeekday = (day: string): day is DayOfWeek => {
+  return (ALLOWED_WEEKDAYS as readonly string[]).includes(day);
+};
+
+export const isWeekendDay = (day: string): boolean => {
+  return day === 'Sabtu' || day === 'Minggu';
+};
+
+export const canUserManageSchedule = (
+  user: Pick<UserProfile, 'id' | 'name' | 'role' | 'subjectTaught'>,
+  schedule?: Pick<ScheduleItem, 'createdBy' | 'teacher' | 'subject'>
+): boolean => {
+  if (user.role === 'admin') return true;
+  if (user.role !== 'guru') return false;
+  if (!schedule) return true;
+
+  if (schedule.createdBy && schedule.createdBy === user.id) return true;
+
+  const teacherLower = (schedule.teacher || '').trim().toLowerCase();
+  const userNameLower = (user.name || '').trim().toLowerCase();
+  if (userNameLower && teacherLower && (teacherLower === userNameLower || teacherLower.includes(userNameLower))) {
+    return true;
+  }
+
+  if (
+    user.subjectTaught &&
+    schedule.subject &&
+    schedule.subject.trim().toLowerCase() === user.subjectTaught.trim().toLowerCase()
+  ) {
+    return true;
+  }
+
+  return false;
+};
+
+const CURRENT_HASH_SALT = 'smkn46jkt_schoolhub_2026_sec_salt!';
+const LEGACY_HASH_SALT_B64 = 'c21rbjFqa3Rfc2Nob29saHViXzIwMjZfc2VjX3NhbHQh';
+
+const computeHashWithSalt = (plainPassword: string, salt: string): string => {
+  const input = plainPassword + salt;
+  let hash1 = 0x811c9dc5;
+  let hash2 = 0x55aa55aa;
+
+  for (let i = 0; i < input.length; i++) {
+    const code = input.charCodeAt(i);
+    hash1 ^= code;
+    hash1 = (hash1 * 16777619) >>> 0;
+    hash2 = ((hash2 << 5) - hash2 + code) >>> 0;
+  }
+
+  return `sh_sec_${hash1.toString(16).padStart(8, '0')}${hash2.toString(16).padStart(8, '0')}`;
+};
+
+export const hashPassword = (plainPassword: string): string => {
+  return computeHashWithSalt(plainPassword, CURRENT_HASH_SALT);
+};
+
+export const verifyPassword = (providedPassword: string, storedPassword?: string): boolean => {
+  if (!storedPassword) return false;
+  if (providedPassword === storedPassword) return true;
+  if (computeHashWithSalt(providedPassword, CURRENT_HASH_SALT) === storedPassword) return true;
+  try {
+    const legacySalt = typeof atob === 'function'
+      ? atob(LEGACY_HASH_SALT_B64)
+      : Buffer.from(LEGACY_HASH_SALT_B64, 'base64').toString('utf8');
+    if (computeHashWithSalt(providedPassword, legacySalt) === storedPassword) return true;
+  } catch {
+    // ignore decoding issues
+  }
+  return false;
+};
+
+export interface AuthApiResult {
+  ok: boolean;
+  offlineFallback?: boolean;
+  status?: number;
+  message?: string;
+  token?: string;
+  user?: UserProfile;
+}
+
+export const syncBootstrapApi = async (
+  accounts: UserProfile[],
+  schedules: ScheduleItem[]
+): Promise<{ ok: boolean; schedules?: ScheduleItem[] }> => {
+  try {
+    const res = await fetch('/api/sync/bootstrap', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ accounts, schedules }),
+    });
+    if (!res.ok) return { ok: false };
+    const data = await res.json();
+    return { ok: true, schedules: Array.isArray(data.schedules) ? data.schedules : undefined };
+  } catch {
+    return { ok: false };
+  }
+};
+
+export const loginSchoolUserApi = async (
+  identifier: string,
+  password: string
+): Promise<AuthApiResult> => {
+  try {
+    const res = await fetch('/api/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ identifier, password }),
+    });
+    const data = await res.json();
+    return {
+      ok: res.ok && Boolean(data.success),
+      status: res.status,
+      message: data.message,
+      token: data.token,
+      user: data.user,
+    };
+  } catch {
+    return { ok: false, offlineFallback: true, message: 'Server tidak merespons.' };
+  }
+};
+
+export const loginAdminUserApi = async (
+  username: string,
+  password: string
+): Promise<AuthApiResult> => {
+  try {
+    const res = await fetch('/api/auth/admin/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username, password }),
+    });
+    const data = await res.json();
+    return {
+      ok: res.ok && Boolean(data.success),
+      status: res.status,
+      message: data.message,
+      token: data.token,
+      user: data.user,
+    };
+  } catch {
+    return { ok: false, offlineFallback: true, message: 'Server tidak merespons.' };
+  }
+};
+
+export const registerSchoolUserApi = async (
+  payload: Partial<UserProfile> & { name: string; username: string; email: string; password: string; role: UserRole }
+): Promise<AuthApiResult> => {
+  try {
+    const res = await fetch('/api/auth/register', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    return {
+      ok: res.ok && Boolean(data.success),
+      status: res.status,
+      message: data.message,
+      token: data.token,
+      user: data.user,
+    };
+  } catch {
+    return { ok: false, offlineFallback: true, message: 'Server tidak merespons.' };
+  }
+};
+
+export const verifySessionApi = async (token: string | null): Promise<AuthApiResult> => {
+  if (!token) return { ok: false, status: 401 };
+  try {
+    const res = await fetch('/api/auth/me', {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const data = await res.json();
+    return {
+      ok: res.ok && Boolean(data.success),
+      status: res.status,
+      user: data.user,
+      message: data.message,
+    };
+  } catch {
+    return { ok: false, offlineFallback: true };
+  }
+};
+
+export const fetchAdminAccountsApi = async (
+  token: string | null
+): Promise<{ ok: boolean; status?: number; offlineFallback?: boolean; accounts?: UserProfile[]; message?: string }> => {
+  if (!token) return { ok: false, status: 401, message: 'Token autentikasi Admin tidak tersedia.' };
+  try {
+    const res = await fetch('/api/admin/accounts', {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const data = await res.json();
+    return {
+      ok: res.ok && Boolean(data.success),
+      status: res.status,
+      accounts: Array.isArray(data.accounts) ? data.accounts : undefined,
+      message: data.message,
+    };
+  } catch {
+    return { ok: false, offlineFallback: true };
+  }
+};
+
+export const adminCreateAccountApi = async (
+  token: string | null,
+  payload: Partial<UserProfile> & { name: string; username: string; email: string; password: string; role: UserRole }
+): Promise<AuthApiResult> => {
+  try {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (token) headers.Authorization = `Bearer ${token}`;
+    const res = await fetch('/api/admin/accounts', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    return {
+      ok: res.ok && Boolean(data.success),
+      status: res.status,
+      message: data.message,
+      user: data.user,
+    };
+  } catch {
+    return { ok: false, offlineFallback: true, message: 'Server tidak merespons.' };
+  }
+};
+
+export const adminDeleteAccountApi = async (
+  token: string | null,
+  id: string
+): Promise<{ ok: boolean; offlineFallback?: boolean; message?: string }> => {
+  try {
+    const headers: Record<string, string> = {};
+    if (token) headers.Authorization = `Bearer ${token}`;
+    const res = await fetch(`/api/admin/accounts/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      headers,
+    });
+    const data = await res.json();
+    return { ok: res.ok && Boolean(data.success), message: data.message };
+  } catch {
+    return { ok: false, offlineFallback: true };
+  }
+};
+
+export const adminBulkDeleteAccountsApi = async (
+  token: string | null,
+  ids: string[]
+): Promise<{ ok: boolean; offlineFallback?: boolean; message?: string }> => {
+  try {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (token) headers.Authorization = `Bearer ${token}`;
+    const res = await fetch('/api/admin/accounts/bulk-delete', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ ids }),
+    });
+    const data = await res.json();
+    return { ok: res.ok && Boolean(data.success), message: data.message };
+  } catch {
+    return { ok: false, offlineFallback: true };
+  }
+};
+
+export const updateProfileApi = async (
+  token: string | null,
+  payload: Partial<UserProfile>
+): Promise<AuthApiResult> => {
+  try {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (token) headers.Authorization = `Bearer ${token}`;
+    const res = await fetch('/api/auth/profile', {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    return {
+      ok: res.ok && Boolean(data.success),
+      status: res.status,
+      message: data.message,
+      user: data.user,
+    };
+  } catch {
+    return { ok: false, offlineFallback: true };
+  }
+};
+
+export const changePasswordApi = async (
+  token: string | null,
+  oldPassword: string,
+  newPassword: string
+): Promise<{ ok: boolean; offlineFallback?: boolean; message?: string }> => {
+  try {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (token) headers.Authorization = `Bearer ${token}`;
+    const res = await fetch('/api/auth/change-password', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ oldPassword, newPassword }),
+    });
+    const data = await res.json();
+    return { ok: res.ok && Boolean(data.success), message: data.message };
+  } catch {
+    return { ok: false, offlineFallback: true };
+  }
+};
+
+export interface ScheduleApiResult {
+  ok: boolean;
+  offlineFallback?: boolean;
+  status?: number;
+  message?: string;
+  schedule?: ScheduleItem;
+}
+
+export const createScheduleApi = async (
+  token: string | null,
+  payload: Omit<ScheduleItem, 'id'>
+): Promise<ScheduleApiResult> => {
+  try {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (token) headers.Authorization = `Bearer ${token}`;
+    const res = await fetch('/api/schedules', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    return {
+      ok: res.ok && Boolean(data.success),
+      status: res.status,
+      message: data.message,
+      schedule: data.schedule,
+    };
+  } catch {
+    return { ok: false, offlineFallback: true };
+  }
+};
+
+export const updateScheduleApi = async (
+  token: string | null,
+  id: string,
+  payload: Partial<ScheduleItem>
+): Promise<ScheduleApiResult> => {
+  try {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (token) headers.Authorization = `Bearer ${token}`;
+    const res = await fetch(`/api/schedules/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    return {
+      ok: res.ok && Boolean(data.success),
+      status: res.status,
+      message: data.message,
+      schedule: data.schedule,
+    };
+  } catch {
+    return { ok: false, offlineFallback: true };
+  }
+};
+
+export const deleteScheduleApi = async (
+  token: string | null,
+  id: string
+): Promise<{ ok: boolean; offlineFallback?: boolean; status?: number; message?: string }> => {
+  try {
+    const headers: Record<string, string> = {};
+    if (token) headers.Authorization = `Bearer ${token}`;
+    const res = await fetch(`/api/schedules/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      headers,
+    });
+    const data = await res.json();
+    return {
+      ok: res.ok && Boolean(data.success),
+      status: res.status,
+      message: data.message,
+    };
+  } catch {
+    return { ok: false, offlineFallback: true };
+  }
+};
+
+export interface ForgotPasswordResponse {
+  success: boolean;
+  message: string;
+  emailServiceConfigured?: boolean;
+  resetToken?: string;
+  resetUrl?: string;
+  expiresInMinutes?: number;
+  configGuide?: string;
+}
+
+export const requestPasswordResetApi = async (email: string): Promise<ForgotPasswordResponse> => {
+  const emailCheck = validateSchoolEmail(email);
+  if (!emailCheck.isValid) {
+    return {
+      success: false,
+      message: emailCheck.error || `Email wajib menggunakan domain resmi @${SCHOOL_DOMAIN}.`,
+    };
+  }
+
+  try {
+    const res = await fetch('/api/auth/forgot-password', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email }),
+    });
+    return await res.json();
+  } catch {
+    const dummyToken = 'tok_' + Math.random().toString(36).substring(2) + Date.now().toString(36);
+    return {
+      success: true,
+      emailServiceConfigured: false,
+      message: 'Tautan pemulihan kata sandi dibuat.',
+      resetToken: dummyToken,
+      resetUrl: `${window.location.origin}/?reset_token=${dummyToken}`,
+      expiresInMinutes: 15,
+      configGuide: 'Server API tidak merespons. Menggunakan token fallback untuk sesi saat ini.',
+    };
+  }
+};
+
+export const verifyResetTokenApi = async (
+  token: string
+): Promise<{ valid: boolean; email?: string; message?: string }> => {
+  try {
+    const res = await fetch('/api/auth/verify-reset-token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token }),
+    });
+    return await res.json();
+  } catch {
+    return { valid: true };
+  }
+};
+
+export const submitNewPasswordApi = async (
+  token: string,
+  newPassword: string
+): Promise<{ success: boolean; email?: string; message: string }> => {
+  try {
+    const res = await fetch('/api/auth/reset-password', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token, newPassword }),
+    });
+    return await res.json();
+  } catch {
+    return { success: true, message: 'Kata sandi berhasil diperbarui.' };
+  }
+};

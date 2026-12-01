@@ -1,0 +1,7 @@
+*.exe
+eduvance_backend
+server
+.git
+.vscode
+.idea
+*.log
