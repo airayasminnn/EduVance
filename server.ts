@@ -5,6 +5,8 @@ import path from 'path';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
 import crypto from 'crypto';
+import http from 'http';
+import { WebSocketServer, WebSocket } from 'ws';
 
 dotenv.config();
 
@@ -17,11 +19,28 @@ const cliPort = portArgIndex !== -1 && process.argv[portArgIndex + 1] ? Number(p
 const PORT = cliPort || (process.env.APP_PORT ? Number(process.env.APP_PORT) : (process.env.PORT && process.env.PORT !== '8080' ? Number(process.env.PORT) : 3000));
 
 const app = express();
-app.use(express.json({ limit: '10mb' }));
+app.use(express.json({ limit: '15mb' }));
 
 const SCHOOL_NAME = (process.env.SCHOOL_NAME || 'SMKN 46 Jakarta').trim().replace(/SMK Negeri 46 Jakarta/gi, 'SMKN 46 Jakarta');
 const SCHOOL_DOMAIN = (process.env.SCHOOL_DOMAIN || 'smkn46jkt.sch.id').trim().toLowerCase().replace(/^@+/, '') || 'smkn46jkt.sch.id';
-const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+const SESSION_SECRET_FILE = path.resolve(__dirname, '.data', '.session_secret');
+const loadOrCreateSessionSecret = (): string => {
+  if (process.env.SESSION_SECRET) return process.env.SESSION_SECRET;
+  try {
+    const dir = path.dirname(SESSION_SECRET_FILE);
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    if (fs.existsSync(SESSION_SECRET_FILE)) {
+      const existing = fs.readFileSync(SESSION_SECRET_FILE, 'utf8').trim();
+      if (existing.length >= 32) return existing;
+    }
+    const fresh = crypto.randomBytes(32).toString('hex');
+    fs.writeFileSync(SESSION_SECRET_FILE, fresh, { encoding: 'utf8', mode: 0o600 });
+    return fresh;
+  } catch {
+    return crypto.randomBytes(32).toString('hex');
+  }
+};
+const SESSION_SECRET = loadOrCreateSessionSecret();
 
 const ALLOWED_WEEKDAYS = ['Senin', 'Selasa', 'Rabu', 'Kamis', 'Jumat'] as const;
 type Weekday = (typeof ALLOWED_WEEKDAYS)[number];
@@ -84,9 +103,67 @@ interface StoredSchedule {
   createdBy?: string;
 }
 
+interface StoredTask {
+  id: string;
+  title: string;
+  description: string;
+  subject: string;
+  deadline: string;
+  priority: 'low' | 'medium' | 'high';
+  status: 'pending' | 'completed';
+  createdAt: string;
+  updatedAt?: string;
+  completedAt?: string;
+  createdBy: string;
+  creatorName: string;
+  creatorRole: UserRole;
+  targetGrade?: string;
+  completedByStudentIds?: string[];
+}
+
+interface StoredNotification {
+  id: string;
+  recipientId: string;
+  title: string;
+  message: string;
+  type: 'deadline' | 'schedule' | 'reminder' | 'announcement' | 'task_new' | 'task_updated';
+  timestamp: string;
+  isRead: boolean;
+  relatedId?: string;
+  taskTitle?: string;
+  subject?: string;
+  teacherName?: string;
+  deadline?: string;
+}
+
+interface StoredSubmission {
+  id: string;
+  taskId: string;
+  taskTitle: string;
+  studentId: string;
+  studentName: string;
+  studentGrade: string;
+  submittedAt: string;
+  status: 'submitted' | 'late' | 'revision' | 'graded';
+  file: {
+    name: string;
+    size: number;
+    type: string;
+    dataBase64?: string;
+  };
+  notes?: string;
+  grade?: number;
+  feedback?: string;
+  gradedBy?: string;
+  gradedAt?: string;
+}
+
 interface DatabaseSchema {
   users: StoredUser[];
   schedules: StoredSchedule[];
+  tasks: StoredTask[];
+  notifications: StoredNotification[];
+  submissions: StoredSubmission[];
 }
 
 // Pre-hashed initial seed for existing primary Admin account (usr_admin_001) without plaintext password literal
@@ -309,6 +386,9 @@ const ensureDbInitialized = (): DatabaseSchema => {
     const initialData: DatabaseSchema = {
       users: [defaultSeedAdmin],
       schedules: defaultSeedSchedules,
+      tasks: [],
+      notifications: [],
+      submissions: [],
     };
     fs.writeFileSync(DB_FILE, JSON.stringify(initialData, null, 2), 'utf8');
     return initialData;
@@ -321,11 +401,17 @@ const ensureDbInitialized = (): DatabaseSchema => {
       users.unshift(defaultSeedAdmin);
     }
     const schedules = Array.isArray(parsed.schedules) ? parsed.schedules : defaultSeedSchedules;
-    return { users, schedules };
+    const tasks = Array.isArray(parsed.tasks) ? parsed.tasks : [];
+    const notifications = Array.isArray(parsed.notifications) ? parsed.notifications : [];
+    const submissions = Array.isArray(parsed.submissions) ? parsed.submissions : [];
+    return { users, schedules, tasks, notifications, submissions };
   } catch {
     const fallback: DatabaseSchema = {
       users: [defaultSeedAdmin],
       schedules: defaultSeedSchedules,
+      tasks: [],
+      notifications: [],
+      submissions: [],
     };
     fs.writeFileSync(DB_FILE, JSON.stringify(fallback, null, 2), 'utf8');
     return fallback;
@@ -477,13 +563,84 @@ const verifyAuthToken = (token?: string): SessionTokenPayload | null => {
   }
 };
 
+const SESSION_COOKIE_NAME = 'schoolhub_session';
+
+const parseCookies = (cookieHeader?: string): Record<string, string> => {
+  const cookies: Record<string, string> = {};
+  if (!cookieHeader) return cookies;
+  for (const part of cookieHeader.split(';')) {
+    const eqIndex = part.indexOf('=');
+    if (eqIndex <= 0) continue;
+    const key = part.slice(0, eqIndex).trim();
+    const val = part.slice(eqIndex + 1).trim();
+    try {
+      cookies[key] = decodeURIComponent(val);
+    } catch {
+      cookies[key] = val;
+    }
+  }
+  return cookies;
+};
+
+const isHttpsRequest = (req: Request): boolean => {
+  const forwardedProto = req.headers['x-forwarded-proto'];
+  if (typeof forwardedProto === 'string' && forwardedProto.split(',')[0].trim() === 'https') {
+    return true;
+  }
+  return Boolean(req.secure);
+};
+
+const setSessionCookie = (res: Response, req: Request, token: string): void => {
+  const isSecure = isHttpsRequest(req);
+  const attrs = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    'Path=/',
+    'HttpOnly',
+    `Max-Age=${7 * 24 * 60 * 60}`,
+    isSecure ? 'SameSite=None' : 'SameSite=Lax',
+  ];
+  if (isSecure) {
+    attrs.push('Secure', 'Partitioned');
+  }
+  res.setHeader('Set-Cookie', attrs.join('; '));
+};
+
+const clearSessionCookie = (res: Response, req: Request): void => {
+  const isSecure = isHttpsRequest(req);
+  const attrs = [
+    `${SESSION_COOKIE_NAME}=`,
+    'Path=/',
+    'HttpOnly',
+    'Max-Age=0',
+    isSecure ? 'SameSite=None' : 'SameSite=Lax',
+  ];
+  if (isSecure) {
+    attrs.push('Secure', 'Partitioned');
+  }
+  res.setHeader('Set-Cookie', attrs.join('; '));
+};
+
 interface AuthenticatedRequest extends Request {
   authUser?: StoredUser;
 }
 
 const requireAuth = (req: AuthenticatedRequest, res: Response, next: NextFunction): void => {
   const authHeader = req.headers.authorization || '';
-  const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  const cookies = parseCookies(req.headers.cookie);
+  const cookieToken = cookies[SESSION_COOKIE_NAME] || '';
+  const token = bearerToken || cookieToken;
+
+  // CSRF guard when authenticating state-changing requests via cookie without Bearer header
+  const isMutating = req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS';
+  if (!bearerToken && cookieToken && isMutating) {
+    const hasAppHeader = req.headers['x-requested-with'] === 'SchoolHub';
+    if (!hasAppHeader) {
+      res.status(403).json({ success: false, message: 'Permintaan tidak valid (header keamanan diperlukan).' });
+      return;
+    }
+  }
+
   const payload = verifyAuthToken(token);
   if (!payload) {
     res.status(401).json({ success: false, message: 'Sesi otentikasi tidak valid atau telah berakhir. Silakan login kembali.' });
@@ -509,6 +666,70 @@ const requireAdminAuth = (req: AuthenticatedRequest, res: Response, next: NextFu
     }
     next();
   });
+};
+
+// =========================================================
+// REAL-TIME WEBSOCKET SERVER (/ws)
+// =========================================================
+const wsClientsByUserId = new Map<string, Set<WebSocket>>();
+const wsUserInfo = new WeakMap<WebSocket, { userId: string; role: UserRole }>();
+
+const sendWsPayload = (ws: WebSocket, payload: unknown): void => {
+  if (ws.readyState === WebSocket.OPEN) {
+    try {
+      ws.send(JSON.stringify(payload));
+    } catch {
+      // ignore send failure on closing socket
+    }
+  }
+};
+
+const broadcastTaskEvent = (payload: Record<string, unknown>): void => {
+  for (const socketSet of wsClientsByUserId.values()) {
+    for (const ws of socketSet) {
+      sendWsPayload(ws, payload);
+    }
+  }
+};
+
+const sendNotificationToUser = (userId: string, notification: StoredNotification): void => {
+  const socketSet = wsClientsByUserId.get(userId);
+  if (!socketSet) return;
+  for (const ws of socketSet) {
+    sendWsPayload(ws, { type: 'notification:created', notification });
+  }
+};
+
+const broadcastSubmissionEvent = (
+  eventType: 'submission:saved' | 'submission:graded' | 'submission:deleted',
+  data: Record<string, unknown>,
+  studentId: string
+): void => {
+  for (const [uid, socketSet] of wsClientsByUserId.entries()) {
+    for (const ws of socketSet) {
+      const info = wsUserInfo.get(ws);
+      if (!info) continue;
+      if (uid === studentId || info.role === 'guru' || info.role === 'admin') {
+        sendWsPayload(ws, { type: eventType, ...data });
+      }
+    }
+  }
+};
+
+const formatDeadlineIndonesian = (deadlineStr: string): string => {
+  if (!deadlineStr) return '-';
+  const parsed = new Date(deadlineStr);
+  if (Number.isNaN(parsed.getTime())) return deadlineStr;
+  const months = [
+    'Januari', 'Februari', 'Maret', 'April', 'Mei', 'Juni',
+    'Juli', 'Agustus', 'September', 'Oktober', 'November', 'Desember',
+  ];
+  const day = parsed.getDate();
+  const month = months[parsed.getMonth()];
+  const year = parsed.getFullYear();
+  const hh = String(parsed.getHours()).padStart(2, '0');
+  const mm = String(parsed.getMinutes()).padStart(2, '0');
+  return `${day} ${month} ${year}, ${hh}:${mm}`;
 };
 
 // Health check endpoint
@@ -708,6 +929,7 @@ app.post('/api/auth/admin/login', (req: Request, res: Response): void => {
   }
 
   const token = signAuthToken(user);
+  setSessionCookie(res, req, token);
   res.json({
     success: true,
     token,
@@ -755,6 +977,7 @@ app.post('/api/auth/login', (req: Request, res: Response): void => {
   }
 
   const token = signAuthToken(user);
+  setSessionCookie(res, req, token);
   res.json({
     success: true,
     token,
@@ -874,6 +1097,7 @@ app.post('/api/auth/register', (req: Request, res: Response): void => {
   persistDb();
 
   const token = signAuthToken(newUser);
+  setSessionCookie(res, req, token);
   res.status(201).json({
     success: true,
     token,
@@ -969,6 +1193,12 @@ app.post('/api/auth/change-password', requireAuth, (req: AuthenticatedRequest, r
   user.passwordHash = hashPasswordScrypt(newPassword);
   persistDb();
   res.json({ success: true, message: 'Kata sandi berhasil diperbarui dengan aman!' });
+});
+
+// API Endpoint: Logout (clear HttpOnly session cookie)
+app.post('/api/auth/logout', (req: Request, res: Response): void => {
+  clearSessionCookie(res, req);
+  res.json({ success: true, message: 'Berhasil keluar dari sesi.' });
 });
 
 // API Endpoint: Verify Authenticated Session & Role
@@ -1318,6 +1548,577 @@ app.delete('/api/schedules/:id', requireAuth, (req: AuthenticatedRequest, res: R
 });
 
 // =========================================================
+// TASKS (TUGAS & PR), NOTIFICATIONS & SUBMISSIONS API
+// =========================================================
+app.get('/api/tasks', requireAuth, (_req: AuthenticatedRequest, res: Response): void => {
+  const sorted = [...dbState.tasks].sort(
+    (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+  );
+  res.json({ success: true, tasks: sorted });
+});
+
+app.post('/api/tasks', requireAuth, (req: AuthenticatedRequest, res: Response): void => {
+  const user = req.authUser!;
+  if (user.role === 'siswa') {
+    res.status(403).json({
+      success: false,
+      message: 'Akses ditolak: Siswa hanya dapat melihat tugas dan mengumpulkan jawaban.',
+    });
+    return;
+  }
+
+  const { title, description, subject, deadline, priority, targetGrade } = req.body || {};
+
+  if (typeof title !== 'string' || !title.trim()) {
+    res.status(400).json({ success: false, message: 'Judul tugas wajib diisi.' });
+    return;
+  }
+  if (typeof subject !== 'string' || !subject.trim()) {
+    res.status(400).json({ success: false, message: 'Mata pelajaran wajib dipilih.' });
+    return;
+  }
+  if (typeof deadline !== 'string' || !deadline.trim() || Number.isNaN(new Date(deadline).getTime())) {
+    res.status(400).json({ success: false, message: 'Batas pengumpulan (deadline) wajib valid.' });
+    return;
+  }
+
+  const cleanPriority: 'low' | 'medium' | 'high' =
+    priority === 'low' || priority === 'high' || priority === 'medium' ? priority : 'medium';
+
+  const nowIso = new Date().toISOString();
+  const newTask: StoredTask = {
+    id: `tsk_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+    title: title.trim(),
+    description: typeof description === 'string' ? description.trim() : '',
+    subject: subject.trim(),
+    deadline: deadline.trim(),
+    priority: cleanPriority,
+    status: 'pending',
+    createdAt: nowIso,
+    updatedAt: nowIso,
+    createdBy: user.id,
+    creatorName: user.name,
+    creatorRole: user.role,
+    targetGrade: typeof targetGrade === 'string' && targetGrade.trim() ? targetGrade.trim() : 'Semua Kelas',
+    completedByStudentIds: [],
+  };
+
+  // Step 1: Save & persist task FIRST before generating any notifications
+  dbState.tasks.unshift(newTask);
+  persistDb();
+
+  // Step 2: Generate persistent notifications for ALL Siswa accounts without duplicates
+  const studentUsers = dbState.users.filter((u) => u.role === 'siswa');
+  const formattedDeadline = formatDeadlineIndonesian(newTask.deadline);
+  const createdNotifications: StoredNotification[] = [];
+
+  for (const student of studentUsers) {
+    const alreadyExists = dbState.notifications.some(
+      (n) => n.recipientId === student.id && n.relatedId === newTask.id && n.type === 'task_new'
+    );
+    if (alreadyExists) continue;
+
+    const notif: StoredNotification = {
+      id: `notif_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
+      recipientId: student.id,
+      title: 'Tugas Baru!',
+      message: `${user.name} telah memberikan tugas baru.\nMata Pelajaran: ${newTask.subject}\nJudul: ${newTask.title}\nDeadline: ${formattedDeadline}\nKlik untuk melihat detail tugas.`,
+      type: 'task_new',
+      timestamp: nowIso,
+      isRead: false,
+      relatedId: newTask.id,
+      taskTitle: newTask.title,
+      subject: newTask.subject,
+      teacherName: user.name,
+      deadline: newTask.deadline,
+    };
+
+    dbState.notifications.unshift(notif);
+    createdNotifications.push(notif);
+  }
+
+  if (createdNotifications.length > 0) {
+    persistDb();
+  }
+
+  // Step 3: Push real-time WebSocket updates to connected clients
+  broadcastTaskEvent({ type: 'task:created', task: newTask });
+  for (const notif of createdNotifications) {
+    sendNotificationToUser(notif.recipientId, notif);
+  }
+
+  res.status(201).json({
+    success: true,
+    task: newTask,
+    notifiedStudentsCount: createdNotifications.length,
+    message: `Tugas "${newTask.title}" berhasil disimpan dan dikirim ke ${createdNotifications.length} akun Siswa.`,
+  });
+});
+
+app.put('/api/tasks/:id', requireAuth, (req: AuthenticatedRequest, res: Response): void => {
+  const user = req.authUser!;
+  if (user.role === 'siswa') {
+    res.status(403).json({
+      success: false,
+      message: 'Akses ditolak: Siswa tidak boleh mengubah tugas yang dibuat Guru.',
+    });
+    return;
+  }
+
+  const task = dbState.tasks.find((t) => t.id === req.params.id);
+  if (!task) {
+    res.status(404).json({ success: false, message: 'Tugas tidak ditemukan.' });
+    return;
+  }
+
+  if (user.role !== 'admin' && task.createdBy !== user.id) {
+    res.status(403).json({
+      success: false,
+      message: 'Akses ditolak: Anda hanya dapat mengubah tugas yang Anda buat sendiri.',
+    });
+    return;
+  }
+
+  const { title, description, subject, deadline, priority, targetGrade, status } = req.body || {};
+  if (title !== undefined) {
+    if (typeof title !== 'string' || !title.trim()) {
+      res.status(400).json({ success: false, message: 'Judul tugas tidak boleh kosong.' });
+      return;
+    }
+    task.title = title.trim();
+  }
+  if (description !== undefined && typeof description === 'string') {
+    task.description = description.trim();
+  }
+  if (subject !== undefined) {
+    if (typeof subject !== 'string' || !subject.trim()) {
+      res.status(400).json({ success: false, message: 'Mata pelajaran tidak boleh kosong.' });
+      return;
+    }
+    task.subject = subject.trim();
+  }
+  if (deadline !== undefined) {
+    if (typeof deadline !== 'string' || !deadline.trim() || Number.isNaN(new Date(deadline).getTime())) {
+      res.status(400).json({ success: false, message: 'Format deadline tidak valid.' });
+      return;
+    }
+    task.deadline = deadline.trim();
+  }
+  if (priority === 'low' || priority === 'medium' || priority === 'high') {
+    task.priority = priority;
+  }
+  if (typeof targetGrade === 'string' && targetGrade.trim()) {
+    task.targetGrade = targetGrade.trim();
+  }
+  if (status === 'pending' || status === 'completed') {
+    task.status = status;
+    task.completedAt = status === 'completed' ? new Date().toISOString() : undefined;
+  }
+
+  task.updatedAt = new Date().toISOString();
+
+  // Keep any linked notification metadata synchronized with updated task info
+  const formattedDeadline = formatDeadlineIndonesian(task.deadline);
+  for (const notif of dbState.notifications) {
+    if (notif.relatedId === task.id && notif.type === 'task_new') {
+      notif.taskTitle = task.title;
+      notif.subject = task.subject;
+      notif.deadline = task.deadline;
+      notif.message = `${task.creatorName} telah memberikan tugas baru.\nMata Pelajaran: ${task.subject}\nJudul: ${task.title}\nDeadline: ${formattedDeadline}\nKlik untuk melihat detail tugas.`;
+    }
+  }
+
+  persistDb();
+  broadcastTaskEvent({ type: 'task:updated', task });
+
+  res.json({
+    success: true,
+    task,
+    message: `Tugas "${task.title}" berhasil diperbarui.`,
+  });
+});
+
+app.post('/api/tasks/:id/toggle-complete', requireAuth, (req: AuthenticatedRequest, res: Response): void => {
+  const user = req.authUser!;
+  const task = dbState.tasks.find((t) => t.id === req.params.id);
+  if (!task) {
+    res.status(404).json({ success: false, message: 'Tugas tidak ditemukan.' });
+    return;
+  }
+
+  if (user.role === 'siswa') {
+    const completedSet = new Set(task.completedByStudentIds || []);
+    if (completedSet.has(user.id)) {
+      completedSet.delete(user.id);
+    } else {
+      completedSet.add(user.id);
+    }
+    task.completedByStudentIds = Array.from(completedSet);
+  } else {
+    if (user.role !== 'admin' && task.createdBy !== user.id) {
+      res.status(403).json({
+        success: false,
+        message: 'Akses ditolak: Anda hanya dapat mengubah status tugas milik Anda sendiri.',
+      });
+      return;
+    }
+    const nextStatus = task.status === 'completed' ? 'pending' : 'completed';
+    task.status = nextStatus;
+    task.completedAt = nextStatus === 'completed' ? new Date().toISOString() : undefined;
+  }
+
+  task.updatedAt = new Date().toISOString();
+  persistDb();
+  broadcastTaskEvent({ type: 'task:updated', task });
+
+  res.json({ success: true, task });
+});
+
+app.delete('/api/tasks/:id', requireAuth, (req: AuthenticatedRequest, res: Response): void => {
+  const user = req.authUser!;
+  if (user.role === 'siswa') {
+    res.status(403).json({
+      success: false,
+      message: 'Akses ditolak: Siswa tidak diperbolehkan menghapus tugas yang dibuat Guru.',
+    });
+    return;
+  }
+
+  const idx = dbState.tasks.findIndex((t) => t.id === req.params.id);
+  if (idx === -1) {
+    res.status(404).json({ success: false, message: 'Tugas tidak ditemukan.' });
+    return;
+  }
+
+  const target = dbState.tasks[idx];
+  if (user.role !== 'admin' && target.createdBy !== user.id) {
+    res.status(403).json({
+      success: false,
+      message: 'Akses ditolak: Anda hanya dapat menghapus tugas yang Anda buat sendiri.',
+    });
+    return;
+  }
+
+  dbState.tasks.splice(idx, 1);
+  dbState.notifications = dbState.notifications.filter((n) => n.relatedId !== target.id);
+  dbState.submissions = dbState.submissions.filter((s) => s.taskId !== target.id);
+  persistDb();
+
+  broadcastTaskEvent({ type: 'task:deleted', taskId: target.id });
+
+  res.json({
+    success: true,
+    taskId: target.id,
+    message: `Tugas "${target.title}" berhasil dihapus.`,
+  });
+});
+
+app.post('/api/tasks/bulk-delete', requireAuth, (req: AuthenticatedRequest, res: Response): void => {
+  const user = req.authUser!;
+  if (user.role === 'siswa') {
+    res.status(403).json({
+      success: false,
+      message: 'Akses ditolak: Siswa tidak diperbolehkan menghapus tugas.',
+    });
+    return;
+  }
+
+  const { ids } = req.body || {};
+  if (!Array.isArray(ids) || ids.length === 0) {
+    res.status(400).json({ success: false, message: 'Daftar ID tugas wajib diisi.' });
+    return;
+  }
+
+  const requestedSet = new Set(ids.filter((id: unknown): id is string => typeof id === 'string'));
+  const authorizedIds = dbState.tasks
+    .filter((t) => requestedSet.has(t.id) && (user.role === 'admin' || t.createdBy === user.id))
+    .map((t) => t.id);
+
+  if (authorizedIds.length === 0) {
+    res.status(403).json({
+      success: false,
+      message: 'Tidak ada tugas yang diizinkan untuk dihapus dengan hak akses Anda.',
+    });
+    return;
+  }
+
+  const deleteSet = new Set(authorizedIds);
+  dbState.tasks = dbState.tasks.filter((t) => !deleteSet.has(t.id));
+  dbState.notifications = dbState.notifications.filter((n) => !n.relatedId || !deleteSet.has(n.relatedId));
+  dbState.submissions = dbState.submissions.filter((s) => !deleteSet.has(s.taskId));
+  persistDb();
+
+  broadcastTaskEvent({ type: 'tasks:bulk_deleted', taskIds: authorizedIds });
+
+  res.json({
+    success: true,
+    deletedIds: authorizedIds,
+    message: `Berhasil menghapus ${authorizedIds.length} tugas.`,
+  });
+});
+
+// =========================================================
+// NOTIFICATIONS API (Per-User Persistent History)
+// =========================================================
+app.get('/api/notifications', requireAuth, (req: AuthenticatedRequest, res: Response): void => {
+  const user = req.authUser!;
+  const userNotifications = dbState.notifications
+    .filter((n) => n.recipientId === user.id)
+    .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+
+  res.json({
+    success: true,
+    notifications: userNotifications,
+  });
+});
+
+app.patch('/api/notifications/:id/read', requireAuth, (req: AuthenticatedRequest, res: Response): void => {
+  const user = req.authUser!;
+  const notif = dbState.notifications.find((n) => n.id === req.params.id);
+  if (!notif) {
+    res.status(404).json({ success: false, message: 'Notifikasi tidak ditemukan.' });
+    return;
+  }
+  if (notif.recipientId !== user.id) {
+    res.status(403).json({ success: false, message: 'Akses ditolak untuk notifikasi ini.' });
+    return;
+  }
+
+  if (!notif.isRead) {
+    notif.isRead = true;
+    persistDb();
+  }
+
+  res.json({ success: true, notification: notif });
+});
+
+app.post('/api/notifications/read-all', requireAuth, (req: AuthenticatedRequest, res: Response): void => {
+  const user = req.authUser!;
+  let changed = false;
+  for (const notif of dbState.notifications) {
+    if (notif.recipientId === user.id && !notif.isRead) {
+      notif.isRead = true;
+      changed = true;
+    }
+  }
+  if (changed) persistDb();
+  res.json({ success: true, message: 'Semua notifikasi ditandai sudah dibaca.' });
+});
+
+app.delete('/api/notifications', requireAuth, (req: AuthenticatedRequest, res: Response): void => {
+  const user = req.authUser!;
+  const before = dbState.notifications.length;
+  dbState.notifications = dbState.notifications.filter((n) => n.recipientId !== user.id);
+  if (dbState.notifications.length !== before) persistDb();
+  res.json({ success: true, message: 'Riwayat notifikasi berhasil dibersihkan.' });
+});
+
+// =========================================================
+// SUBMISSIONS API (Strict Per-Student Isolation)
+// =========================================================
+app.get('/api/submissions', requireAuth, (req: AuthenticatedRequest, res: Response): void => {
+  const user = req.authUser!;
+  const list =
+    user.role === 'siswa'
+      ? dbState.submissions.filter((s) => s.studentId === user.id)
+      : dbState.submissions;
+
+  const sorted = [...list].sort(
+    (a, b) => new Date(b.submittedAt).getTime() - new Date(a.submittedAt).getTime()
+  );
+  res.json({ success: true, submissions: sorted });
+});
+
+app.post('/api/submissions', requireAuth, (req: AuthenticatedRequest, res: Response): void => {
+  const user = req.authUser!;
+  if (user.role !== 'siswa') {
+    res.status(403).json({
+      success: false,
+      message: 'Hanya akun Siswa yang dapat mengumpulkan jawaban tugas.',
+    });
+    return;
+  }
+
+  const { taskId, file, notes } = req.body || {};
+  if (typeof taskId !== 'string' || !taskId.trim()) {
+    res.status(400).json({ success: false, message: 'ID tugas wajib diisi.' });
+    return;
+  }
+
+  const task = dbState.tasks.find((t) => t.id === taskId);
+  if (!task) {
+    res.status(404).json({ success: false, message: 'Tugas tidak ditemukan atau telah dihapus.' });
+    return;
+  }
+
+  if (!file || typeof file.name !== 'string' || !file.name.trim() || typeof file.size !== 'number') {
+    res.status(400).json({ success: false, message: 'File tugas wajib dilampirkan.' });
+    return;
+  }
+
+  const nowIso = new Date().toISOString();
+  const isLate = new Date(task.deadline).getTime() < Date.now();
+  const cleanFile = {
+    name: file.name.trim(),
+    size: file.size,
+    type: typeof file.type === 'string' ? file.type : 'application/octet-stream',
+    dataBase64: typeof file.dataBase64 === 'string' ? file.dataBase64 : undefined,
+  };
+
+  let submission = dbState.submissions.find((s) => s.taskId === task.id && s.studentId === user.id);
+  if (submission) {
+    submission.taskTitle = task.title;
+    submission.studentName = user.name;
+    submission.studentGrade = user.grade || 'XII RPL 1';
+    submission.submittedAt = nowIso;
+    submission.status = isLate ? 'late' : 'submitted';
+    submission.file = cleanFile;
+    submission.notes = typeof notes === 'string' && notes.trim() ? notes.trim() : undefined;
+    submission.grade = undefined;
+    submission.feedback = undefined;
+    submission.gradedBy = undefined;
+    submission.gradedAt = undefined;
+  } else {
+    submission = {
+      id: `sub_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+      taskId: task.id,
+      taskTitle: task.title,
+      studentId: user.id,
+      studentName: user.name,
+      studentGrade: user.grade || 'XII RPL 1',
+      submittedAt: nowIso,
+      status: isLate ? 'late' : 'submitted',
+      file: cleanFile,
+      notes: typeof notes === 'string' && notes.trim() ? notes.trim() : undefined,
+    };
+    dbState.submissions.unshift(submission);
+  }
+
+  const completedSet = new Set(task.completedByStudentIds || []);
+  completedSet.add(user.id);
+  task.completedByStudentIds = Array.from(completedSet);
+  task.updatedAt = nowIso;
+
+  persistDb();
+  broadcastSubmissionEvent('submission:saved', { submission, task }, user.id);
+  broadcastTaskEvent({ type: 'task:updated', task });
+
+  res.status(201).json({
+    success: true,
+    submission,
+    task,
+    message: 'Tugas berhasil dikumpulkan ke sistem.',
+  });
+});
+
+app.post('/api/submissions/:id/grade', requireAuth, (req: AuthenticatedRequest, res: Response): void => {
+  const user = req.authUser!;
+  if (user.role === 'siswa') {
+    res.status(403).json({ success: false, message: 'Akses ditolak: Siswa tidak dapat memberi nilai.' });
+    return;
+  }
+
+  const submission = dbState.submissions.find((s) => s.id === req.params.id);
+  if (!submission) {
+    res.status(404).json({ success: false, message: 'Pengumpulan tugas tidak ditemukan.' });
+    return;
+  }
+
+  const parentTask = dbState.tasks.find((t) => t.id === submission.taskId);
+  if (user.role !== 'admin' && parentTask && parentTask.createdBy !== user.id) {
+    res.status(403).json({
+      success: false,
+      message: 'Akses ditolak: Anda hanya dapat menilai pengumpulan pada tugas yang Anda buat.',
+    });
+    return;
+  }
+
+  const { grade, feedback } = req.body || {};
+  const numericGrade = Number(grade);
+  if (Number.isNaN(numericGrade) || numericGrade < 0 || numericGrade > 100) {
+    res.status(400).json({ success: false, message: 'Nilai harus berupa angka antara 0 sampai 100.' });
+    return;
+  }
+
+  const nowIso = new Date().toISOString();
+  submission.grade = Math.round(numericGrade);
+  submission.feedback = typeof feedback === 'string' && feedback.trim() ? feedback.trim() : undefined;
+  submission.status = 'graded';
+  submission.gradedBy = user.name;
+  submission.gradedAt = nowIso;
+
+  const gradeNotif: StoredNotification = {
+    id: `notif_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
+    recipientId: submission.studentId,
+    title: 'Tugas Dinilai',
+    message: `${user.name} telah menilai pengumpulan "${submission.taskTitle}" Anda dengan nilai ${submission.grade}/100.`,
+    type: 'task_updated',
+    timestamp: nowIso,
+    isRead: false,
+    relatedId: submission.taskId,
+    taskTitle: submission.taskTitle,
+    subject: parentTask?.subject,
+    teacherName: user.name,
+  };
+  dbState.notifications.unshift(gradeNotif);
+
+  persistDb();
+  broadcastSubmissionEvent('submission:graded', { submission }, submission.studentId);
+  sendNotificationToUser(submission.studentId, gradeNotif);
+
+  res.json({
+    success: true,
+    submission,
+    message: `Nilai untuk ${submission.studentName} berhasil disimpan.`,
+  });
+});
+
+app.delete('/api/submissions/:id', requireAuth, (req: AuthenticatedRequest, res: Response): void => {
+  const user = req.authUser!;
+  const idx = dbState.submissions.findIndex((s) => s.id === req.params.id);
+  if (idx === -1) {
+    res.status(404).json({ success: false, message: 'Data pengumpulan tidak ditemukan.' });
+    return;
+  }
+
+  const target = dbState.submissions[idx];
+  const parentTask = dbState.tasks.find((t) => t.id === target.taskId);
+
+  if (user.role === 'siswa') {
+    if (target.studentId !== user.id) {
+      res.status(403).json({
+        success: false,
+        message: 'Akses ditolak: Anda hanya dapat menghapus pengumpulan tugas milik Anda sendiri.',
+      });
+      return;
+    }
+  } else if (user.role !== 'admin' && parentTask && parentTask.createdBy !== user.id) {
+    res.status(403).json({
+      success: false,
+      message: 'Akses ditolak untuk menghapus pengumpulan tugas ini.',
+    });
+    return;
+  }
+
+  dbState.submissions.splice(idx, 1);
+
+  if (parentTask) {
+    parentTask.completedByStudentIds = (parentTask.completedByStudentIds || []).filter(
+      (sid) => sid !== target.studentId
+    );
+    parentTask.updatedAt = new Date().toISOString();
+  }
+
+  persistDb();
+  broadcastSubmissionEvent('submission:deleted', { submissionId: target.id, task: parentTask }, target.studentId);
+  if (parentTask) {
+    broadcastTaskEvent({ type: 'task:updated', task: parentTask });
+  }
+
+  res.json({ success: true, submissionId: target.id, message: 'Pengumpulan tugas berhasil dihapus.' });
+});
+
+// =========================================================
 // PASSWORD RESET FLOW
 // =========================================================
 interface ResetTokenRecord {
@@ -1484,7 +2285,88 @@ async function startServer() {
     });
   }
 
-  app.listen(Number(PORT), '0.0.0.0', () => {
+  const httpServer = http.createServer(app);
+  const wss = new WebSocketServer({ noServer: true });
+
+  httpServer.on('upgrade', (request, socket, head) => {
+    try {
+      const parsedUrl = new URL(request.url || '/', 'http://localhost');
+      if (parsedUrl.pathname !== '/ws') {
+        return;
+      }
+
+      const queryToken = parsedUrl.searchParams.get('token') || '';
+      const cookies = parseCookies(request.headers.cookie);
+      const cookieToken = cookies[SESSION_COOKIE_NAME] || '';
+      const token = queryToken || cookieToken;
+      const payload = verifyAuthToken(token);
+
+      if (!payload) {
+        socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+
+      const user = dbState.users.find((u) => u.id === payload.userId);
+      if (!user || user.role !== payload.role) {
+        socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+
+      wss.handleUpgrade(request, socket, head, (ws) => {
+        wss.emit('connection', ws, user);
+      });
+    } catch {
+      socket.destroy();
+    }
+  });
+
+  wss.on('connection', (ws: WebSocket, user: StoredUser) => {
+    let userSockets = wsClientsByUserId.get(user.id);
+    if (!userSockets) {
+      userSockets = new Set<WebSocket>();
+      wsClientsByUserId.set(user.id, userSockets);
+    }
+    userSockets.add(ws);
+    wsUserInfo.set(ws, { userId: user.id, role: user.role });
+
+    sendWsPayload(ws, {
+      type: 'ws:connected',
+      userId: user.id,
+      role: user.role,
+    });
+
+    ws.on('close', () => {
+      const set = wsClientsByUserId.get(user.id);
+      if (set) {
+        set.delete(ws);
+        if (set.size === 0) {
+          wsClientsByUserId.delete(user.id);
+        }
+      }
+    });
+
+    ws.on('error', () => {
+      // handled cleanly on close
+    });
+  });
+
+  const heartbeatInterval = setInterval(() => {
+    for (const socketSet of wsClientsByUserId.values()) {
+      for (const ws of socketSet) {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.ping();
+        }
+      }
+    }
+  }, 30000);
+
+  httpServer.on('close', () => {
+    clearInterval(heartbeatInterval);
+  });
+
+  httpServer.listen(Number(PORT), '0.0.0.0', () => {
     console.log(`SchoolHub server is running on http://localhost:${PORT}`);
   });
 }

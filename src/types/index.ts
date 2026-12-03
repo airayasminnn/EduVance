@@ -55,6 +55,7 @@ export interface Task {
   priority: Priority;
   status: TaskStatus;
   createdAt: string;
+  updatedAt?: string;
   completedAt?: string;
   createdBy: string; // User ID
   creatorName: string;
@@ -114,10 +115,15 @@ export interface NotificationItem {
   id: string;
   title: string;
   message: string;
-  type: 'deadline' | 'schedule' | 'reminder' | 'announcement';
+  type: 'deadline' | 'schedule' | 'reminder' | 'announcement' | 'task_new' | 'task_updated';
   timestamp: string;
   isRead: boolean;
   relatedId?: string;
+  recipientId?: string;
+  taskTitle?: string;
+  subject?: string;
+  teacherName?: string;
+  deadline?: string;
 }
 
 

@@ -3,7 +3,7 @@ import { Search, X, CheckSquare, BookOpen, Calendar, ArrowRight } from 'lucide-r
 import { useSchoolHub } from '../../context/SchoolHubContext';
 
 export const GlobalSearchModal: React.FC = () => {
-  const { isSearchOpen, setIsSearchOpen, tasks, notes, schedules, setActivePage } = useSchoolHub();
+  const { isSearchOpen, setIsSearchOpen, tasks, notes, schedules, setActivePage, setSelectedTaskIdForDetail } = useSchoolHub();
   const [query, setQuery] = useState('');
   const inputRef = useRef<HTMLInputElement>(null);
 
@@ -125,6 +125,7 @@ export const GlobalSearchModal: React.FC = () => {
                       <div
                         key={task.id}
                         onClick={() => {
+                          setSelectedTaskIdForDetail(task.id);
                           setActivePage('tugas');
                           setIsSearchOpen(false);
                         }}

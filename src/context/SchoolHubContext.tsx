@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useEffect } from 'react';
+import React, { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react';
 import confetti from 'canvas-confetti';
 import {
   UserProfile,
@@ -18,12 +18,9 @@ import {
   initialAccounts,
   initialCategories,
   initialSubjectList,
-  initialTasks,
   initialNotes,
   initialActivityLogs,
   initialSchedules,
-  initialNotifications,
-  initialSubmissions,
   initialGrades,
 } from '../data/dummyData';
 import {
@@ -39,6 +36,8 @@ import {
   syncBootstrapApi,
   loginSchoolUserApi,
   loginAdminUserApi,
+  logoutApi,
+  verifySessionApi,
   fetchAdminAccountsApi,
   registerSchoolUserApi,
   adminCreateAccountApi,
@@ -49,6 +48,20 @@ import {
   createScheduleApi,
   updateScheduleApi,
   deleteScheduleApi,
+  fetchTasksApi,
+  createTaskApi,
+  updateTaskApi,
+  toggleTaskCompleteApi,
+  deleteTaskApi,
+  bulkDeleteTasksApi,
+  fetchNotificationsApi,
+  markNotificationReadApi,
+  markAllNotificationsReadApi,
+  clearNotificationsApi,
+  fetchSubmissionsApi,
+  submitTaskWorkApi,
+  gradeSubmissionApi,
+  deleteSubmissionApi,
 } from '../utils/authUtils';
 
 const normalizeLegacySchoolText = (value?: string): string | undefined => {
@@ -104,13 +117,18 @@ interface SchoolHubContextType {
   setThemeMode: (mode: ThemeMode) => void;
   isDarkEffective: boolean;
 
-  // Tasks (RBAC enforced)
+  // Tasks (RBAC enforced + Backend & Real-time WebSocket synced)
   tasks: Task[];
-  addTask: (task: Omit<Task, 'id' | 'createdAt' | 'createdBy' | 'creatorName' | 'creatorRole'>) => boolean;
-  updateTask: (id: string, task: Partial<Task>) => boolean;
-  deleteTask: (id: string) => boolean;
-  deleteMultipleTasks: (ids: string[]) => boolean;
-  toggleTaskStatus: (id: string) => void;
+  isTasksLoading: boolean;
+  tasksError: string | null;
+  reloadTasksAndNotifications: () => Promise<void>;
+  selectedTaskIdForDetail: string | null;
+  setSelectedTaskIdForDetail: (id: string | null) => void;
+  addTask: (task: Omit<Task, 'id' | 'createdAt' | 'createdBy' | 'creatorName' | 'creatorRole'>) => Promise<boolean>;
+  updateTask: (id: string, task: Partial<Task>) => Promise<boolean>;
+  deleteTask: (id: string) => Promise<boolean>;
+  deleteMultipleTasks: (ids: string[]) => Promise<boolean>;
+  toggleTaskStatus: (id: string) => Promise<void>;
 
   // Note Categories CRUD (Dynamic & Editable)
   categories: NoteCategory[];
@@ -150,9 +168,9 @@ interface SchoolHubContextType {
     taskId: string,
     fileData: { name: string; size: number; type: string; dataBase64?: string },
     notes?: string
-  ) => { success: boolean; message: string };
-  gradeTaskSubmission: (submissionId: string, grade: number, feedback?: string) => boolean;
-  deleteTaskSubmission: (submissionId: string) => boolean;
+  ) => Promise<{ success: boolean; message: string }>;
+  gradeTaskSubmission: (submissionId: string, grade: number, feedback?: string) => Promise<boolean>;
+  deleteTaskSubmission: (submissionId: string) => Promise<boolean>;
 
   // Rekap Nilai (Admin, Guru, Siswa)
   grades: StudentGrade[];
@@ -295,20 +313,22 @@ export const SchoolHubProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   const [isDarkEffective, setIsDarkEffective] = useState<boolean>(false);
 
-  // 6. Tasks
+  // 6. Tasks (Real data loaded from backend DB — zero dummy/static tasks)
   const [tasks, setTasks] = useState<Task[]>(() => {
-    const saved = localStorage.getItem('schoolhub_tasks_v2');
-    if (!saved) return initialTasks;
     try {
-      const parsed: Task[] = JSON.parse(saved);
-      return parsed.map((t) => ({
-        ...t,
-        creatorName: normalizeLegacySchoolText(t.creatorName) || t.creatorName,
-      }));
+      const cached = localStorage.getItem('schoolhub_tasks_cache_v3');
+      if (cached) {
+        const parsed = JSON.parse(cached);
+        if (Array.isArray(parsed)) return parsed;
+      }
     } catch {
-      return initialTasks;
+      // ignore
     }
+    return [];
   });
+  const [isTasksLoading, setIsTasksLoading] = useState<boolean>(false);
+  const [tasksError, setTasksError] = useState<string | null>(null);
+  const [selectedTaskIdForDetail, setSelectedTaskIdForDetail] = useState<string | null>(null);
 
   // 7. Categories
   const [categories, setCategories] = useState<NoteCategory[]>(() => {
@@ -334,11 +354,8 @@ export const SchoolHubProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     return saved ? JSON.parse(saved) : initialSchedules;
   });
 
-  // 11. Notifications
-  const [notifications, setNotifications] = useState<NotificationItem[]>(() => {
-    const saved = localStorage.getItem('schoolhub_notifs_v2');
-    return saved ? JSON.parse(saved) : initialNotifications;
-  });
+  // 11. Notifications (Per-user persistent notifications loaded from backend DB — zero dummy data)
+  const [notifications, setNotifications] = useState<NotificationItem[]>([]);
 
   // 12. Activity Logs
   const [activityLogs, setActivityLogs] = useState<ActivityLog[]>(() => {
@@ -355,11 +372,8 @@ export const SchoolHubProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     }
   });
 
-  // 13. Task Submissions
-  const [submissions, setSubmissions] = useState<TaskSubmission[]>(() => {
-    const saved = localStorage.getItem('schoolhub_submissions_v2');
-    return saved ? JSON.parse(saved) : initialSubmissions;
-  });
+  // 13. Task Submissions (Per-user isolated submissions loaded from backend DB — zero dummy data)
+  const [submissions, setSubmissions] = useState<TaskSubmission[]>([]);
 
   // 14. Student Grades & Rekap Nilai
   const [grades, setGrades] = useState<StudentGrade[]>(() => {
@@ -369,6 +383,8 @@ export const SchoolHubProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   // 15. In-memory session token & Admin verification state (never stored in localStorage) & UI Modals & Toasts
   const [authToken, setAuthToken] = useState<string | null>(null);
+  const authTokenRef = useRef<string | null>(null);
+  authTokenRef.current = authToken;
   const [isAdminVerified, setIsAdminVerified] = useState<boolean>(false);
   const [isSearchOpen, setIsSearchOpen] = useState(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
@@ -379,13 +395,28 @@ export const SchoolHubProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     onConfirm: () => {},
   });
 
-  // Clean up any leftover AI chat history & perform non-destructive bootstrap sync
+  // Clean up legacy AI chat history & legacy dummy localStorage keys; restore real server session via HttpOnly cookie if available
   useEffect(() => {
     try {
       localStorage.removeItem('schoolhub_ai_chat_history');
+      localStorage.removeItem('schoolhub_tasks_v2');
+      localStorage.removeItem('schoolhub_notifs_v2');
+      localStorage.removeItem('schoolhub_submissions_v2');
     } catch {
       // ignore storage errors
     }
+
+    verifySessionApi(authTokenRef.current).then((res) => {
+      if (res.ok && res.user) {
+        setCurrentUser(res.user);
+        setIsLoggedIn(true);
+        setIsAdminVerified(res.user.role === 'admin');
+      } else if (!res.offlineFallback && res.status === 401 && !authTokenRef.current) {
+        setIsLoggedIn(false);
+        setIsAdminVerified(false);
+        localStorage.removeItem('schoolhub_auth_session_v2');
+      }
+    });
 
     syncBootstrapApi(accounts, schedules).then((res) => {
       if (res.ok && res.schedules && res.schedules.length > 0) {
@@ -404,7 +435,7 @@ export const SchoolHubProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Sync to localStorage
+  // Sync non-sensitive UI & user-scoped caches to localStorage
   useEffect(() => {
     localStorage.setItem('schoolhub_accounts_v2', JSON.stringify(accounts));
   }, [accounts]);
@@ -418,7 +449,11 @@ export const SchoolHubProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   }, [isLoggedIn]);
 
   useEffect(() => {
-    localStorage.setItem('schoolhub_tasks_v2', JSON.stringify(tasks));
+    try {
+      localStorage.setItem('schoolhub_tasks_cache_v3', JSON.stringify(tasks));
+    } catch {
+      // ignore quota error
+    }
   }, [tasks]);
 
   useEffect(() => {
@@ -438,16 +473,26 @@ export const SchoolHubProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   }, [schedules]);
 
   useEffect(() => {
-    localStorage.setItem('schoolhub_notifs_v2', JSON.stringify(notifications));
-  }, [notifications]);
+    if (!isLoggedIn || !currentUser?.id) return;
+    try {
+      localStorage.setItem(`schoolhub_notifs_cache_v3_${currentUser.id}`, JSON.stringify(notifications));
+    } catch {
+      // ignore
+    }
+  }, [notifications, isLoggedIn, currentUser?.id]);
 
   useEffect(() => {
     localStorage.setItem('schoolhub_activities_v2', JSON.stringify(activityLogs));
   }, [activityLogs]);
 
   useEffect(() => {
-    localStorage.setItem('schoolhub_submissions_v2', JSON.stringify(submissions));
-  }, [submissions]);
+    if (!isLoggedIn || !currentUser?.id) return;
+    try {
+      localStorage.setItem(`schoolhub_submissions_cache_v3_${currentUser.id}`, JSON.stringify(submissions));
+    } catch {
+      // ignore
+    }
+  }, [submissions, isLoggedIn, currentUser?.id]);
 
   useEffect(() => {
     localStorage.setItem('schoolhub_grades_v2', JSON.stringify(grades));
@@ -940,9 +985,13 @@ export const SchoolHubProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   // Auth: Logout
   const logout = () => {
+    logoutApi();
     setAuthToken(null);
     setIsAdminVerified(false);
     setIsLoggedIn(false);
+    setNotifications([]);
+    setSubmissions([]);
+    setSelectedTaskIdForDetail(null);
     localStorage.removeItem('schoolhub_auth_session_v2');
     showToast('Kamu telah berhasil keluar dari akun.', 'info');
   };
@@ -1095,148 +1144,356 @@ export const SchoolHubProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     showToast('Foto profil telah dikembalikan ke bawaan.', 'info');
   };
 
-  // ================= TASKS WITH RBAC ENFORCEMENT =================
-  const addTask = (taskData: Omit<Task, 'id' | 'createdAt' | 'createdBy' | 'creatorName' | 'creatorRole'>): boolean => {
-    // Permission check: Siswa CANNOT add tasks
+  // ================= BACKEND + REAL-TIME WEBSOCKET SYNC FOR TASKS, NOTIFICATIONS & SUBMISSIONS =================
+  const reloadTasksAndNotifications = useCallback(async () => {
+    if (!isLoggedIn) return;
+    setIsTasksLoading(true);
+    setTasksError(null);
+
+    const token = authTokenRef.current;
+    const [tasksRes, notifsRes, subsRes] = await Promise.all([
+      fetchTasksApi(token),
+      fetchNotificationsApi(token),
+      fetchSubmissionsApi(token),
+    ]);
+
+    if (tasksRes.ok && tasksRes.tasks) {
+      setTasks(tasksRes.tasks);
+    } else if (!tasksRes.offlineFallback && tasksRes.status === 401) {
+      setTasksError('Sesi berakhir. Silakan login kembali untuk menyinkronkan tugas.');
+    } else if (!tasksRes.ok) {
+      setTasksError(tasksRes.message || 'Gagal memuat tugas terbaru dari server.');
+    }
+
+    if (notifsRes.ok && notifsRes.notifications) {
+      setNotifications(notifsRes.notifications);
+    } else if (notifsRes.offlineFallback && currentUser?.id) {
+      try {
+        const cachedNotifs = localStorage.getItem(`schoolhub_notifs_cache_v3_${currentUser.id}`);
+        if (cachedNotifs) {
+          const parsed = JSON.parse(cachedNotifs);
+          if (Array.isArray(parsed)) setNotifications(parsed);
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    if (subsRes.ok && subsRes.submissions) {
+      setSubmissions(subsRes.submissions);
+    } else if (subsRes.offlineFallback && currentUser?.id) {
+      try {
+        const cachedSubs = localStorage.getItem(`schoolhub_submissions_cache_v3_${currentUser.id}`);
+        if (cachedSubs) {
+          const parsed = JSON.parse(cachedSubs);
+          if (Array.isArray(parsed)) setSubmissions(parsed);
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    setIsTasksLoading(false);
+  }, [isLoggedIn, currentUser?.id]);
+
+  // Clear per-user lists on account switch and hydrate + subscribe via WebSocket when logged in
+  useEffect(() => {
+    if (!isLoggedIn || !currentUser?.id) {
+      setNotifications([]);
+      setSubmissions([]);
+      return;
+    }
+
+    // Load user-scoped cache first only while server fetch is in-flight
+    try {
+      const cachedNotifs = localStorage.getItem(`schoolhub_notifs_cache_v3_${currentUser.id}`);
+      setNotifications(cachedNotifs ? JSON.parse(cachedNotifs) : []);
+      const cachedSubs = localStorage.getItem(`schoolhub_submissions_cache_v3_${currentUser.id}`);
+      setSubmissions(cachedSubs ? JSON.parse(cachedSubs) : []);
+    } catch {
+      setNotifications([]);
+      setSubmissions([]);
+    }
+
+    reloadTasksAndNotifications();
+
+    let isDisposed = false;
+    let ws: WebSocket | null = null;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let reconnectAttempt = 0;
+
+    const connectWs = () => {
+      if (isDisposed) return;
+      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const tokenParam = authTokenRef.current ? `?token=${encodeURIComponent(authTokenRef.current)}` : '';
+      const wsUrl = `${protocol}//${window.location.host}/ws${tokenParam}`;
+
+      try {
+        ws = new WebSocket(wsUrl);
+      } catch {
+        return;
+      }
+
+      ws.onopen = () => {
+        reconnectAttempt = 0;
+        reloadTasksAndNotifications();
+      };
+
+      ws.onmessage = (event) => {
+        try {
+          const msg = JSON.parse(event.data);
+          if (!msg || typeof msg.type !== 'string') return;
+
+          switch (msg.type) {
+            case 'task:created': {
+              if (!msg.task) break;
+              setTasks((prev) => {
+                if (prev.some((t) => t.id === msg.task.id)) return prev;
+                return [msg.task, ...prev];
+              });
+              break;
+            }
+            case 'task:updated': {
+              if (!msg.task) break;
+              setTasks((prev) => {
+                const exists = prev.some((t) => t.id === msg.task.id);
+                if (!exists) return [msg.task, ...prev];
+                return prev.map((t) => (t.id === msg.task.id ? msg.task : t));
+              });
+              break;
+            }
+            case 'task:deleted': {
+              if (!msg.taskId) break;
+              setTasks((prev) => prev.filter((t) => t.id !== msg.taskId));
+              setNotifications((prev) => prev.filter((n) => n.relatedId !== msg.taskId));
+              setSubmissions((prev) => prev.filter((s) => s.taskId !== msg.taskId));
+              break;
+            }
+            case 'tasks:bulk_deleted': {
+              if (!Array.isArray(msg.taskIds)) break;
+              const delSet = new Set(msg.taskIds as string[]);
+              setTasks((prev) => prev.filter((t) => !delSet.has(t.id)));
+              setNotifications((prev) => prev.filter((n) => !n.relatedId || !delSet.has(n.relatedId)));
+              setSubmissions((prev) => prev.filter((s) => !delSet.has(s.taskId)));
+              break;
+            }
+            case 'notification:created': {
+              if (!msg.notification) break;
+              if (msg.notification.recipientId && msg.notification.recipientId !== currentUser.id) break;
+              let inserted = false;
+              setNotifications((prev) => {
+                if (prev.some((n) => n.id === msg.notification.id)) return prev;
+                inserted = true;
+                return [msg.notification, ...prev];
+              });
+              if (inserted) {
+                const detailLabel = msg.notification.taskTitle
+                  ? `${msg.notification.teacherName || 'Guru'}: ${msg.notification.taskTitle} (${msg.notification.subject || 'Tugas'})`
+                  : msg.notification.message;
+                showToast(detailLabel, 'info', msg.notification.title || 'Tugas Baru!');
+              }
+              break;
+            }
+            case 'submission:saved':
+            case 'submission:graded': {
+              if (!msg.submission) break;
+              if (currentUser.role === 'siswa' && msg.submission.studentId !== currentUser.id) break;
+              setSubmissions((prev) => {
+                const idx = prev.findIndex((s) => s.id === msg.submission.id);
+                if (idx >= 0) {
+                  return prev.map((s) => (s.id === msg.submission.id ? msg.submission : s));
+                }
+                return [msg.submission, ...prev];
+              });
+              break;
+            }
+            case 'submission:deleted': {
+              if (!msg.submissionId) break;
+              setSubmissions((prev) => prev.filter((s) => s.id !== msg.submissionId));
+              break;
+            }
+            default:
+              break;
+          }
+        } catch {
+          // ignore malformed ws message
+        }
+      };
+
+      ws.onclose = () => {
+        if (isDisposed) return;
+        const delay = Math.min(15000, 1500 * Math.pow(2, reconnectAttempt));
+        reconnectAttempt += 1;
+        reconnectTimer = setTimeout(() => {
+          connectWs();
+        }, delay);
+      };
+    };
+
+    connectWs();
+
+    const handleOnline = () => {
+      reloadTasksAndNotifications();
+      if (!ws || ws.readyState === WebSocket.CLOSED) {
+        if (reconnectTimer) clearTimeout(reconnectTimer);
+        connectWs();
+      }
+    };
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        reloadTasksAndNotifications();
+      }
+    };
+
+    window.addEventListener('online', handleOnline);
+    document.addEventListener('visibilitychange', handleVisibility);
+
+    return () => {
+      isDisposed = true;
+      window.removeEventListener('online', handleOnline);
+      document.removeEventListener('visibilitychange', handleVisibility);
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+        ws.close();
+      }
+    };
+  }, [isLoggedIn, currentUser?.id, currentUser?.role, authToken, reloadTasksAndNotifications]);
+
+  // ================= TASKS WITH RBAC & DATABASE PERSISTENCE =================
+  const addTask = async (
+    taskData: Omit<Task, 'id' | 'createdAt' | 'createdBy' | 'creatorName' | 'creatorRole'>
+  ): Promise<boolean> => {
     if (currentUser.role === 'siswa') {
       showToast('Akses ditolak: Siswa tidak diizinkan membuat tugas baru.', 'error');
       return false;
     }
 
-    const newTask: Task = {
-      ...taskData,
-      id: `tsk_${Date.now()}`,
-      createdAt: new Date().toISOString(),
-      createdBy: currentUser.id,
-      creatorName: currentUser.name,
-      creatorRole: currentUser.role,
-      completedByStudentIds: [],
-    };
+    const res = await createTaskApi(authTokenRef.current, taskData);
+    if (!res.ok || !res.task) {
+      showToast(res.message || 'Gagal menyimpan tugas ke database. Pastikan server aktif dan coba lagi.', 'error');
+      return false;
+    }
 
-    setTasks((prev) => [newTask, ...prev]);
-    logActivity(`Membuat tugas baru "${newTask.title}" (${newTask.subject})`, 'task');
-    showToast(`Tugas "${newTask.title}" berhasil diterbitkan!`, 'success');
+    const savedTask = res.task;
+    setTasks((prev) => {
+      if (prev.some((t) => t.id === savedTask.id)) return prev;
+      return [savedTask, ...prev];
+    });
+    logActivity(`Membuat tugas baru "${savedTask.title}" (${savedTask.subject})`, 'task');
+    showToast(
+      res.notifiedStudentsCount && res.notifiedStudentsCount > 0
+        ? `Tugas "${savedTask.title}" diterbitkan & notifikasi dikirim ke ${res.notifiedStudentsCount} Siswa!`
+        : `Tugas "${savedTask.title}" berhasil disimpan dan diterbitkan!`,
+      'success'
+    );
     return true;
   };
 
-  const updateTask = (id: string, updatedFields: Partial<Task>): boolean => {
-    // Permission check: Siswa CANNOT update/edit tasks
+  const updateTask = async (id: string, updatedFields: Partial<Task>): Promise<boolean> => {
     if (currentUser.role === 'siswa') {
       showToast('Akses ditolak: Siswa tidak diizinkan mengubah data tugas.', 'error');
       return false;
     }
 
-    setTasks((prev) =>
-      prev.map((task) => (task.id === id ? { ...task, ...updatedFields } : task))
-    );
-    logActivity(`Memperbarui tugas ID: ${id}`, 'task');
+    const res = await updateTaskApi(authTokenRef.current, id, updatedFields);
+    if (!res.ok || !res.task) {
+      showToast(res.message || 'Gagal memperbarui tugas di server.', 'error');
+      return false;
+    }
+
+    const updatedTask = res.task;
+    setTasks((prev) => prev.map((task) => (task.id === id ? updatedTask : task)));
+    logActivity(`Memperbarui tugas "${updatedTask.title}"`, 'task');
     showToast('Perubahan tugas berhasil disimpan!', 'success');
     return true;
   };
 
-  const deleteTask = (id: string): boolean => {
-    // Permission check: Siswa CANNOT delete tasks
+  const deleteTask = async (id: string): Promise<boolean> => {
     if (currentUser.role === 'siswa') {
       showToast('Akses ditolak: Siswa tidak diizinkan menghapus tugas.', 'error');
       return false;
     }
 
     const taskToDelete = tasks.find((t) => t.id === id);
+    const res = await deleteTaskApi(authTokenRef.current, id);
+    if (!res.ok) {
+      showToast(res.message || 'Gagal menghapus tugas dari server.', 'error');
+      return false;
+    }
+
     setTasks((prev) => prev.filter((t) => t.id !== id));
+    setNotifications((prev) => prev.filter((n) => n.relatedId !== id));
+    setSubmissions((prev) => prev.filter((s) => s.taskId !== id));
     logActivity(`Menghapus tugas "${taskToDelete?.title || id}"`, 'task');
     showToast(`Tugas "${taskToDelete?.title || ''}" telah dihapus.`, 'info');
     return true;
   };
 
-  const deleteMultipleTasks = (ids: string[]): boolean => {
-    // Permission check: Siswa CANNOT delete tasks
+  const deleteMultipleTasks = async (ids: string[]): Promise<boolean> => {
     if (currentUser.role === 'siswa') {
       showToast('Akses ditolak: Siswa tidak diizinkan menghapus tugas.', 'error');
       return false;
     }
     if (!ids || ids.length === 0) return false;
 
-    const idSet = new Set(ids);
-    const validDeletable = tasks.filter((t) => {
-      if (!idSet.has(t.id)) return false;
-      if (currentUser.role === 'admin') return true;
-      return t.createdBy === currentUser.id;
-    });
-
-    if (validDeletable.length === 0) {
-      showToast('Tidak ada tugas yang dapat dihapus.', 'warning');
+    const res = await bulkDeleteTasksApi(authTokenRef.current, ids);
+    if (!res.ok) {
+      showToast(res.message || 'Gagal menghapus tugas secara massal.', 'error');
       return false;
     }
 
-    const validIds = new Set(validDeletable.map((t) => t.id));
+    const deletedIds = res.deletedIds || ids;
+    const validIds = new Set(deletedIds);
     setTasks((prev) => prev.filter((t) => !validIds.has(t.id)));
-    logActivity(`Menghapus massal ${validDeletable.length} tugas/PR`, 'task');
-    showToast(`Berhasil menghapus ${validDeletable.length} tugas.`, 'success');
+    setNotifications((prev) => prev.filter((n) => !n.relatedId || !validIds.has(n.relatedId)));
+    setSubmissions((prev) => prev.filter((s) => !validIds.has(s.taskId)));
+    logActivity(`Menghapus massal ${deletedIds.length} tugas/PR`, 'task');
+    showToast(`Berhasil menghapus ${deletedIds.length} tugas.`, 'success');
     return true;
   };
 
-  const toggleTaskStatus = (id: string) => {
-    setTasks((prev) =>
-      prev.map((task) => {
-        if (task.id === id) {
-          const completedList = task.completedByStudentIds || [];
-          const isCurrentlyCompleted =
-            currentUser.role === 'siswa'
-              ? completedList.includes(currentUser.id) || task.status === 'completed'
-              : task.status === 'completed';
+  const toggleTaskStatus = async (id: string): Promise<void> => {
+    const res = await toggleTaskCompleteApi(authTokenRef.current, id);
+    if (!res.ok || !res.task) {
+      showToast(res.message || 'Gagal memperbarui status tugas.', 'error');
+      return;
+    }
 
-          const nextStatus = isCurrentlyCompleted ? 'pending' : 'completed';
+    const updatedTask = res.task;
+    const isNowCompleted =
+      currentUser.role === 'siswa'
+        ? Boolean(updatedTask.completedByStudentIds?.includes(currentUser.id))
+        : updatedTask.status === 'completed';
 
-          let updatedStudentIds = [...completedList];
-          if (currentUser.role === 'siswa') {
-            if (nextStatus === 'completed') {
-              if (!updatedStudentIds.includes(currentUser.id)) {
-                updatedStudentIds.push(currentUser.id);
-              }
-            } else {
-              updatedStudentIds = updatedStudentIds.filter((sid) => sid !== currentUser.id);
-            }
-          }
+    setTasks((prev) => prev.map((t) => (t.id === id ? updatedTask : t)));
 
-          if (nextStatus === 'completed') {
-            try {
-              confetti({
-                particleCount: 50,
-                spread: 60,
-                origin: { y: 0.8 },
-                colors: ['#970747', '#B5175C', '#F7E5ED', '#39845A'],
-              });
-            } catch {
-              // ignore
-            }
-            showToast(`Hebat! Tugas "${task.title}" telah diselesaikan! 🎉`, 'success');
-            logActivity(`Menyelesaikan tugas "${task.title}"`, 'task');
+    if (isNowCompleted) {
+      try {
+        confetti({
+          particleCount: 50,
+          spread: 60,
+          origin: { y: 0.8 },
+          colors: ['#970747', '#B5175C', '#F7E5ED', '#39845A'],
+        });
+      } catch {
+        // ignore
+      }
+      showToast(`Hebat! Tugas "${updatedTask.title}" telah diselesaikan! 🎉`, 'success');
+      logActivity(`Menyelesaikan tugas "${updatedTask.title}"`, 'task');
 
-            if (currentUser.role === 'siswa') {
-              const updatedSiswa = {
-                ...currentUser,
-                completedTasksCount: (currentUser.completedTasksCount || 0) + 1,
-              };
-              setCurrentUser(updatedSiswa);
-              setAccounts((accs) =>
-                accs.map((a) => (a.id === updatedSiswa.id ? updatedSiswa : a))
-              );
-            }
-          } else {
-            showToast(`Status tugas diubah menjadi belum selesai.`, 'info');
-            logActivity(`Mengubah status tugas "${task.title}" menjadi belum selesai`, 'task');
-          }
-
-          return {
-            ...task,
-            status: nextStatus,
-            completedAt: nextStatus === 'completed' ? new Date().toISOString() : undefined,
-            completedByStudentIds: updatedStudentIds,
-          };
-        }
-        return task;
-      })
-    );
+      if (currentUser.role === 'siswa') {
+        const updatedSiswa = {
+          ...currentUser,
+          completedTasksCount: (currentUser.completedTasksCount || 0) + 1,
+        };
+        setCurrentUser(updatedSiswa);
+        setAccounts((accs) => accs.map((a) => (a.id === updatedSiswa.id ? updatedSiswa : a)));
+      }
+    } else {
+      showToast('Status tugas diubah menjadi belum selesai.', 'info');
+      logActivity(`Mengubah status tugas "${updatedTask.title}" menjadi belum selesai`, 'task');
+    }
   };
 
   // ================= NOTE CATEGORIES CRUD =================
@@ -1577,20 +1834,23 @@ export const SchoolHubProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     return true;
   };
 
-  // ================= NOTIFICATIONS =================
+  // ================= NOTIFICATIONS (Persisted Per User) =================
   const markNotificationAsRead = (id: string) => {
     setNotifications((prev) =>
       prev.map((n) => (n.id === id ? { ...n, isRead: true } : n))
     );
+    markNotificationReadApi(authTokenRef.current, id);
   };
 
   const markAllNotificationsAsRead = () => {
     setNotifications((prev) => prev.map((n) => ({ ...n, isRead: true })));
+    markAllNotificationsReadApi(authTokenRef.current);
     showToast('Semua notifikasi telah ditandai sudah dibaca.', 'info');
   };
 
   const clearAllNotifications = () => {
     setNotifications([]);
+    clearNotificationsApi(authTokenRef.current);
     showToast('Semua notifikasi telah dibersihkan.', 'info');
   };
 
@@ -1609,83 +1869,55 @@ export const SchoolHubProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     logActivity('Menyelesaikan 1 sesi fokus Pomodoro (25 Menit)', 'pomodoro');
   };
 
-  // ================= TASK SUBMISSIONS (Upload & Penilaian) =================
-  const submitTaskWork = (
+  // ================= TASK SUBMISSIONS (Upload & Penilaian, Backend Isolated) =================
+  const submitTaskWork = async (
     taskId: string,
     fileData: { name: string; size: number; type: string; dataBase64?: string },
     notes?: string
-  ): { success: boolean; message: string } => {
-    const task = tasks.find((t) => t.id === taskId);
-    if (!task) {
-      return { success: false, message: 'Tugas tidak ditemukan di sistem.' };
-    }
-
+  ): Promise<{ success: boolean; message: string }> => {
     if (currentUser.role !== 'siswa') {
       return { success: false, message: 'Hanya akun Siswa yang dapat mengumpulkan tugas.' };
     }
 
-    const isLate = new Date() > new Date(task.deadline);
-    const existingSubmissionIndex = submissions.findIndex(
-      (s) => s.taskId === taskId && s.studentId === currentUser.id
-    );
-
-    const submissionRecord: TaskSubmission = {
-      id: existingSubmissionIndex >= 0 ? submissions[existingSubmissionIndex].id : `sub_${Date.now()}`,
-      taskId,
-      taskTitle: task.title,
-      studentId: currentUser.id,
-      studentName: currentUser.name,
-      studentGrade: currentUser.grade || 'XII RPL 1',
-      submittedAt: new Date().toISOString(),
-      status: isLate ? 'late' : 'submitted',
-      file: fileData,
-      notes: notes?.trim() || undefined,
-    };
-
-    if (existingSubmissionIndex >= 0) {
-      setSubmissions((prev) =>
-        prev.map((s, idx) => (idx === existingSubmissionIndex ? submissionRecord : s))
-      );
-      showToast(
-        isLate
-          ? 'Pengumpulan tugas diperbarui (Terlambat melewati batas waktu).'
-          : 'Pengumpulan tugas berhasil diperbarui tepat waktu!',
-        isLate ? 'warning' : 'success'
-      );
-    } else {
-      setSubmissions((prev) => [submissionRecord, ...prev]);
-      showToast(
-        isLate
-          ? 'Tugas berhasil dikumpulkan (Terlambat melewati batas waktu).'
-          : 'Tugas berhasil dikumpulkan tepat waktu!',
-        isLate ? 'warning' : 'success'
-      );
+    const res = await submitTaskWorkApi(authTokenRef.current, taskId, fileData, notes);
+    if (!res.ok || !res.submission) {
+      const msg = res.message || 'Gagal mengumpulkan tugas ke server.';
+      showToast(msg, 'error');
+      return { success: false, message: msg };
     }
 
-    // Update task completedByStudentIds
-    setTasks((prev) =>
-      prev.map((t) => {
-        if (t.id === taskId) {
-          const prevCompleted = t.completedByStudentIds || [];
-          if (!prevCompleted.includes(currentUser.id)) {
-            return {
-              ...t,
-              completedByStudentIds: [...prevCompleted, currentUser.id],
-            };
-          }
-        }
-        return t;
-      })
-    );
+    const savedSubmission = res.submission;
+    setSubmissions((prev) => {
+      const idx = prev.findIndex((s) => s.id === savedSubmission.id);
+      if (idx >= 0) {
+        return prev.map((s) => (s.id === savedSubmission.id ? savedSubmission : s));
+      }
+      return [savedSubmission, ...prev];
+    });
 
-    logActivity(`Mengumpulkan tugas "${task.title}" (${fileData.name})`, 'task');
+    if (res.task) {
+      setTasks((prev) => prev.map((t) => (t.id === res.task!.id ? res.task! : t)));
+    }
+
+    const isLate = savedSubmission.status === 'late';
+    showToast(
+      isLate
+        ? 'Tugas berhasil dikumpulkan (Terlambat melewati batas waktu).'
+        : 'Tugas berhasil dikumpulkan tepat waktu!',
+      isLate ? 'warning' : 'success'
+    );
+    logActivity(`Mengumpulkan tugas "${savedSubmission.taskTitle}" (${fileData.name})`, 'task');
     return {
       success: true,
       message: isLate ? 'Tugas terkumpul (Terlambat)' : 'Tugas berhasil dikumpulkan tepat waktu',
     };
   };
 
-  const gradeTaskSubmission = (submissionId: string, grade: number, feedback?: string): boolean => {
+  const gradeTaskSubmission = async (
+    submissionId: string,
+    grade: number,
+    feedback?: string
+  ): Promise<boolean> => {
     if (currentUser.role === 'siswa') {
       showToast('Siswa tidak memiliki izin menilai tugas.', 'error');
       return false;
@@ -1696,29 +1928,17 @@ export const SchoolHubProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       return false;
     }
 
-    const sub = submissions.find((s) => s.id === submissionId);
-    if (!sub) {
-      showToast('Data pengumpulan tidak ditemukan.', 'error');
+    const res = await gradeSubmissionApi(authTokenRef.current, submissionId, grade, feedback);
+    if (!res.ok || !res.submission) {
+      showToast(res.message || 'Gagal menyimpan nilai pengumpulan ke server.', 'error');
       return false;
     }
 
+    const sub = res.submission;
+    setSubmissions((prev) => prev.map((s) => (s.id === submissionId ? sub : s)));
+
     const task = tasks.find((t) => t.id === sub.taskId);
     const subjectName = task ? task.subject : 'Pemrograman Web';
-
-    setSubmissions((prev) =>
-      prev.map((s) =>
-        s.id === submissionId
-          ? {
-              ...s,
-              status: 'graded',
-              grade,
-              feedback: feedback?.trim() || undefined,
-              gradedBy: currentUser.name,
-              gradedAt: new Date().toISOString(),
-            }
-          : s
-      )
-    );
 
     // Sync to grades list so it reflects in Rekap Nilai
     setGrades((prev) => {
@@ -1739,7 +1959,7 @@ export const SchoolHubProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         teacherName: currentUser.name,
         period: 'Semester Ganjil 2026/2027',
         assessmentType: 'tugas',
-        score: grade,
+        score: sub.grade ?? grade,
         weight: 30,
         feedback: feedback?.trim() || 'Penilaian tugas dari guru pengampu',
         updatedAt: new Date().toISOString(),
@@ -1752,12 +1972,17 @@ export const SchoolHubProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       return [updatedGradeObj, ...prev];
     });
 
-    logActivity(`Menilai tugas siswa ${sub.studentName} dengan nilai ${grade}`, 'task');
-    showToast(`Nilai ${grade} berhasil disimpan untuk ${sub.studentName}!`, 'success');
+    logActivity(`Menilai tugas siswa ${sub.studentName} dengan nilai ${sub.grade ?? grade}`, 'task');
+    showToast(`Nilai ${sub.grade ?? grade} berhasil disimpan untuk ${sub.studentName}!`, 'success');
     return true;
   };
 
-  const deleteTaskSubmission = (submissionId: string): boolean => {
+  const deleteTaskSubmission = async (submissionId: string): Promise<boolean> => {
+    const res = await deleteSubmissionApi(authTokenRef.current, submissionId);
+    if (!res.ok) {
+      showToast(res.message || 'Gagal menghapus pengumpulan tugas.', 'error');
+      return false;
+    }
     setSubmissions((prev) => prev.filter((s) => s.id !== submissionId));
     showToast('Pengumpulan tugas telah dihapus.', 'info');
     return true;
@@ -1908,6 +2133,11 @@ export const SchoolHubProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         setThemeMode,
         isDarkEffective,
         tasks,
+        isTasksLoading,
+        tasksError,
+        reloadTasksAndNotifications,
+        selectedTaskIdForDetail,
+        setSelectedTaskIdForDetail,
         addTask,
         updateTask,
         deleteTask,

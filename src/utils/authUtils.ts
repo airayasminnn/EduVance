@@ -3,7 +3,7 @@
  * SchoolHub - SMKN 46 Jakarta (@smkn46jkt.sch.id)
  */
 
-import { DayOfWeek, ScheduleItem, UserProfile, UserRole } from '../types';
+import { DayOfWeek, NotificationItem, ScheduleItem, Task, TaskSubmission, UserProfile, UserRole } from '../types';
 
 export const SCHOOL_NAME = 'SMKN 46 Jakarta';
 export const SCHOOL_DOMAIN = 'smkn46jkt.sch.id';
@@ -225,6 +225,19 @@ export const syncBootstrapApi = async (
   }
 };
 
+const buildApiHeaders = (token: string | null, includeJsonContentType = false): Record<string, string> => {
+  const headers: Record<string, string> = {
+    'X-Requested-With': 'SchoolHub',
+  };
+  if (includeJsonContentType) {
+    headers['Content-Type'] = 'application/json';
+  }
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+  return headers;
+};
+
 export const loginSchoolUserApi = async (
   identifier: string,
   password: string
@@ -232,7 +245,8 @@ export const loginSchoolUserApi = async (
   try {
     const res = await fetch('/api/auth/login', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      headers: buildApiHeaders(null, true),
       body: JSON.stringify({ identifier, password }),
     });
     const data = await res.json();
@@ -255,7 +269,8 @@ export const loginAdminUserApi = async (
   try {
     const res = await fetch('/api/auth/admin/login', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      headers: buildApiHeaders(null, true),
       body: JSON.stringify({ username, password }),
     });
     const data = await res.json();
@@ -277,7 +292,8 @@ export const registerSchoolUserApi = async (
   try {
     const res = await fetch('/api/auth/register', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      headers: buildApiHeaders(null, true),
       body: JSON.stringify(payload),
     });
     const data = await res.json();
@@ -293,11 +309,23 @@ export const registerSchoolUserApi = async (
   }
 };
 
+export const logoutApi = async (): Promise<void> => {
+  try {
+    await fetch('/api/auth/logout', {
+      method: 'POST',
+      credentials: 'include',
+      headers: buildApiHeaders(null),
+    });
+  } catch {
+    // ignore network failure on logout
+  }
+};
+
 export const verifySessionApi = async (token: string | null): Promise<AuthApiResult> => {
-  if (!token) return { ok: false, status: 401 };
   try {
     const res = await fetch('/api/auth/me', {
-      headers: { Authorization: `Bearer ${token}` },
+      credentials: 'include',
+      headers: buildApiHeaders(token),
     });
     const data = await res.json();
     return {
@@ -314,10 +342,10 @@ export const verifySessionApi = async (token: string | null): Promise<AuthApiRes
 export const fetchAdminAccountsApi = async (
   token: string | null
 ): Promise<{ ok: boolean; status?: number; offlineFallback?: boolean; accounts?: UserProfile[]; message?: string }> => {
-  if (!token) return { ok: false, status: 401, message: 'Token autentikasi Admin tidak tersedia.' };
   try {
     const res = await fetch('/api/admin/accounts', {
-      headers: { Authorization: `Bearer ${token}` },
+      credentials: 'include',
+      headers: buildApiHeaders(token),
     });
     const data = await res.json();
     return {
@@ -336,11 +364,10 @@ export const adminCreateAccountApi = async (
   payload: Partial<UserProfile> & { name: string; username: string; email: string; password: string; role: UserRole }
 ): Promise<AuthApiResult> => {
   try {
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    if (token) headers.Authorization = `Bearer ${token}`;
     const res = await fetch('/api/admin/accounts', {
       method: 'POST',
-      headers,
+      credentials: 'include',
+      headers: buildApiHeaders(token, true),
       body: JSON.stringify(payload),
     });
     const data = await res.json();
@@ -360,11 +387,10 @@ export const adminDeleteAccountApi = async (
   id: string
 ): Promise<{ ok: boolean; offlineFallback?: boolean; message?: string }> => {
   try {
-    const headers: Record<string, string> = {};
-    if (token) headers.Authorization = `Bearer ${token}`;
     const res = await fetch(`/api/admin/accounts/${encodeURIComponent(id)}`, {
       method: 'DELETE',
-      headers,
+      credentials: 'include',
+      headers: buildApiHeaders(token),
     });
     const data = await res.json();
     return { ok: res.ok && Boolean(data.success), message: data.message };
@@ -378,11 +404,10 @@ export const adminBulkDeleteAccountsApi = async (
   ids: string[]
 ): Promise<{ ok: boolean; offlineFallback?: boolean; message?: string }> => {
   try {
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    if (token) headers.Authorization = `Bearer ${token}`;
     const res = await fetch('/api/admin/accounts/bulk-delete', {
       method: 'POST',
-      headers,
+      credentials: 'include',
+      headers: buildApiHeaders(token, true),
       body: JSON.stringify({ ids }),
     });
     const data = await res.json();
@@ -397,11 +422,10 @@ export const updateProfileApi = async (
   payload: Partial<UserProfile>
 ): Promise<AuthApiResult> => {
   try {
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    if (token) headers.Authorization = `Bearer ${token}`;
     const res = await fetch('/api/auth/profile', {
       method: 'PUT',
-      headers,
+      credentials: 'include',
+      headers: buildApiHeaders(token, true),
       body: JSON.stringify(payload),
     });
     const data = await res.json();
@@ -422,11 +446,10 @@ export const changePasswordApi = async (
   newPassword: string
 ): Promise<{ ok: boolean; offlineFallback?: boolean; message?: string }> => {
   try {
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    if (token) headers.Authorization = `Bearer ${token}`;
     const res = await fetch('/api/auth/change-password', {
       method: 'POST',
-      headers,
+      credentials: 'include',
+      headers: buildApiHeaders(token, true),
       body: JSON.stringify({ oldPassword, newPassword }),
     });
     const data = await res.json();
@@ -449,11 +472,10 @@ export const createScheduleApi = async (
   payload: Omit<ScheduleItem, 'id'>
 ): Promise<ScheduleApiResult> => {
   try {
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    if (token) headers.Authorization = `Bearer ${token}`;
     const res = await fetch('/api/schedules', {
       method: 'POST',
-      headers,
+      credentials: 'include',
+      headers: buildApiHeaders(token, true),
       body: JSON.stringify(payload),
     });
     const data = await res.json();
@@ -474,11 +496,10 @@ export const updateScheduleApi = async (
   payload: Partial<ScheduleItem>
 ): Promise<ScheduleApiResult> => {
   try {
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    if (token) headers.Authorization = `Bearer ${token}`;
     const res = await fetch(`/api/schedules/${encodeURIComponent(id)}`, {
       method: 'PUT',
-      headers,
+      credentials: 'include',
+      headers: buildApiHeaders(token, true),
       body: JSON.stringify(payload),
     });
     const data = await res.json();
@@ -498,11 +519,10 @@ export const deleteScheduleApi = async (
   id: string
 ): Promise<{ ok: boolean; offlineFallback?: boolean; status?: number; message?: string }> => {
   try {
-    const headers: Record<string, string> = {};
-    if (token) headers.Authorization = `Bearer ${token}`;
     const res = await fetch(`/api/schedules/${encodeURIComponent(id)}`, {
       method: 'DELETE',
-      headers,
+      credentials: 'include',
+      headers: buildApiHeaders(token),
     });
     const data = await res.json();
     return {
@@ -512,6 +532,324 @@ export const deleteScheduleApi = async (
     };
   } catch {
     return { ok: false, offlineFallback: true };
+  }
+};
+
+// =========================================================
+// TASKS, NOTIFICATIONS & SUBMISSIONS API CLIENT
+// =========================================================
+export const fetchTasksApi = async (
+  token: string | null
+): Promise<{ ok: boolean; status?: number; offlineFallback?: boolean; tasks?: Task[]; message?: string }> => {
+  try {
+    const res = await fetch('/api/tasks', {
+      credentials: 'include',
+      headers: buildApiHeaders(token),
+    });
+    const data = await res.json();
+    return {
+      ok: res.ok && Boolean(data.success),
+      status: res.status,
+      tasks: Array.isArray(data.tasks) ? data.tasks : undefined,
+      message: data.message,
+    };
+  } catch {
+    return { ok: false, offlineFallback: true, message: 'Gagal terhubung ke server untuk memuat tugas.' };
+  }
+};
+
+export const createTaskApi = async (
+  token: string | null,
+  payload: Omit<Task, 'id' | 'createdAt' | 'createdBy' | 'creatorName' | 'creatorRole'>
+): Promise<{
+  ok: boolean;
+  status?: number;
+  offlineFallback?: boolean;
+  task?: Task;
+  notifiedStudentsCount?: number;
+  message?: string;
+}> => {
+  try {
+    const res = await fetch('/api/tasks', {
+      method: 'POST',
+      credentials: 'include',
+      headers: buildApiHeaders(token, true),
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    return {
+      ok: res.ok && Boolean(data.success),
+      status: res.status,
+      task: data.task,
+      notifiedStudentsCount: data.notifiedStudentsCount,
+      message: data.message,
+    };
+  } catch {
+    return { ok: false, offlineFallback: true, message: 'Gagal menghubungi server saat menyimpan tugas.' };
+  }
+};
+
+export const updateTaskApi = async (
+  token: string | null,
+  id: string,
+  payload: Partial<Task>
+): Promise<{ ok: boolean; status?: number; offlineFallback?: boolean; task?: Task; message?: string }> => {
+  try {
+    const res = await fetch(`/api/tasks/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      credentials: 'include',
+      headers: buildApiHeaders(token, true),
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    return {
+      ok: res.ok && Boolean(data.success),
+      status: res.status,
+      task: data.task,
+      message: data.message,
+    };
+  } catch {
+    return { ok: false, offlineFallback: true, message: 'Gagal menghubungi server saat memperbarui tugas.' };
+  }
+};
+
+export const toggleTaskCompleteApi = async (
+  token: string | null,
+  id: string
+): Promise<{ ok: boolean; status?: number; offlineFallback?: boolean; task?: Task; message?: string }> => {
+  try {
+    const res = await fetch(`/api/tasks/${encodeURIComponent(id)}/toggle-complete`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: buildApiHeaders(token),
+    });
+    const data = await res.json();
+    return {
+      ok: res.ok && Boolean(data.success),
+      status: res.status,
+      task: data.task,
+      message: data.message,
+    };
+  } catch {
+    return { ok: false, offlineFallback: true, message: 'Gagal mengubah status tugas.' };
+  }
+};
+
+export const deleteTaskApi = async (
+  token: string | null,
+  id: string
+): Promise<{ ok: boolean; status?: number; offlineFallback?: boolean; message?: string }> => {
+  try {
+    const res = await fetch(`/api/tasks/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      credentials: 'include',
+      headers: buildApiHeaders(token),
+    });
+    const data = await res.json();
+    return {
+      ok: res.ok && Boolean(data.success),
+      status: res.status,
+      message: data.message,
+    };
+  } catch {
+    return { ok: false, offlineFallback: true, message: 'Gagal menghubungi server saat menghapus tugas.' };
+  }
+};
+
+export const bulkDeleteTasksApi = async (
+  token: string | null,
+  ids: string[]
+): Promise<{ ok: boolean; status?: number; offlineFallback?: boolean; deletedIds?: string[]; message?: string }> => {
+  try {
+    const res = await fetch('/api/tasks/bulk-delete', {
+      method: 'POST',
+      credentials: 'include',
+      headers: buildApiHeaders(token, true),
+      body: JSON.stringify({ ids }),
+    });
+    const data = await res.json();
+    return {
+      ok: res.ok && Boolean(data.success),
+      status: res.status,
+      deletedIds: Array.isArray(data.deletedIds) ? data.deletedIds : undefined,
+      message: data.message,
+    };
+  } catch {
+    return { ok: false, offlineFallback: true, message: 'Gagal menghubungi server saat menghapus tugas.' };
+  }
+};
+
+export const fetchNotificationsApi = async (
+  token: string | null
+): Promise<{ ok: boolean; status?: number; offlineFallback?: boolean; notifications?: NotificationItem[]; message?: string }> => {
+  try {
+    const res = await fetch('/api/notifications', {
+      credentials: 'include',
+      headers: buildApiHeaders(token),
+    });
+    const data = await res.json();
+    return {
+      ok: res.ok && Boolean(data.success),
+      status: res.status,
+      notifications: Array.isArray(data.notifications) ? data.notifications : undefined,
+      message: data.message,
+    };
+  } catch {
+    return { ok: false, offlineFallback: true, message: 'Gagal memuat notifikasi dari server.' };
+  }
+};
+
+export const markNotificationReadApi = async (
+  token: string | null,
+  id: string
+): Promise<{ ok: boolean; offlineFallback?: boolean; message?: string }> => {
+  try {
+    const res = await fetch(`/api/notifications/${encodeURIComponent(id)}/read`, {
+      method: 'PATCH',
+      credentials: 'include',
+      headers: buildApiHeaders(token),
+    });
+    const data = await res.json();
+    return { ok: res.ok && Boolean(data.success), message: data.message };
+  } catch {
+    return { ok: false, offlineFallback: true };
+  }
+};
+
+export const markAllNotificationsReadApi = async (
+  token: string | null
+): Promise<{ ok: boolean; offlineFallback?: boolean; message?: string }> => {
+  try {
+    const res = await fetch('/api/notifications/read-all', {
+      method: 'POST',
+      credentials: 'include',
+      headers: buildApiHeaders(token),
+    });
+    const data = await res.json();
+    return { ok: res.ok && Boolean(data.success), message: data.message };
+  } catch {
+    return { ok: false, offlineFallback: true };
+  }
+};
+
+export const clearNotificationsApi = async (
+  token: string | null
+): Promise<{ ok: boolean; offlineFallback?: boolean; message?: string }> => {
+  try {
+    const res = await fetch('/api/notifications', {
+      method: 'DELETE',
+      credentials: 'include',
+      headers: buildApiHeaders(token),
+    });
+    const data = await res.json();
+    return { ok: res.ok && Boolean(data.success), message: data.message };
+  } catch {
+    return { ok: false, offlineFallback: true };
+  }
+};
+
+export const fetchSubmissionsApi = async (
+  token: string | null
+): Promise<{ ok: boolean; status?: number; offlineFallback?: boolean; submissions?: TaskSubmission[]; message?: string }> => {
+  try {
+    const res = await fetch('/api/submissions', {
+      credentials: 'include',
+      headers: buildApiHeaders(token),
+    });
+    const data = await res.json();
+    return {
+      ok: res.ok && Boolean(data.success),
+      status: res.status,
+      submissions: Array.isArray(data.submissions) ? data.submissions : undefined,
+      message: data.message,
+    };
+  } catch {
+    return { ok: false, offlineFallback: true, message: 'Gagal memuat data pengumpulan tugas.' };
+  }
+};
+
+export const submitTaskWorkApi = async (
+  token: string | null,
+  taskId: string,
+  file: { name: string; size: number; type: string; dataBase64?: string },
+  notes?: string
+): Promise<{
+  ok: boolean;
+  status?: number;
+  offlineFallback?: boolean;
+  submission?: TaskSubmission;
+  task?: Task;
+  message?: string;
+}> => {
+  try {
+    const res = await fetch('/api/submissions', {
+      method: 'POST',
+      credentials: 'include',
+      headers: buildApiHeaders(token, true),
+      body: JSON.stringify({ taskId, file, notes }),
+    });
+    const data = await res.json();
+    return {
+      ok: res.ok && Boolean(data.success),
+      status: res.status,
+      submission: data.submission,
+      task: data.task,
+      message: data.message,
+    };
+  } catch {
+    return { ok: false, offlineFallback: true, message: 'Gagal terhubung ke server saat mengumpulkan tugas.' };
+  }
+};
+
+export const gradeSubmissionApi = async (
+  token: string | null,
+  submissionId: string,
+  grade: number,
+  feedback?: string
+): Promise<{
+  ok: boolean;
+  status?: number;
+  offlineFallback?: boolean;
+  submission?: TaskSubmission;
+  message?: string;
+}> => {
+  try {
+    const res = await fetch(`/api/submissions/${encodeURIComponent(submissionId)}/grade`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: buildApiHeaders(token, true),
+      body: JSON.stringify({ grade, feedback }),
+    });
+    const data = await res.json();
+    return {
+      ok: res.ok && Boolean(data.success),
+      status: res.status,
+      submission: data.submission,
+      message: data.message,
+    };
+  } catch {
+    return { ok: false, offlineFallback: true, message: 'Gagal terhubung ke server saat menyimpan nilai.' };
+  }
+};
+
+export const deleteSubmissionApi = async (
+  token: string | null,
+  submissionId: string
+): Promise<{ ok: boolean; status?: number; offlineFallback?: boolean; message?: string }> => {
+  try {
+    const res = await fetch(`/api/submissions/${encodeURIComponent(submissionId)}`, {
+      method: 'DELETE',
+      credentials: 'include',
+      headers: buildApiHeaders(token),
+    });
+    const data = await res.json();
+    return {
+      ok: res.ok && Boolean(data.success),
+      status: res.status,
+      message: data.message,
+    };
+  } catch {
+    return { ok: false, offlineFallback: true, message: 'Gagal terhubung ke server saat menghapus pengumpulan.' };
   }
 };
 

@@ -165,7 +165,7 @@ export const TaskSubmissionModal: React.FC<TaskSubmissionModalProps> = ({
     setUploadError('');
 
     try {
-      const res = submitTaskWork(
+      const res = await submitTaskWork(
         task.id,
         {
           name: selectedFile.file.name,
@@ -196,13 +196,13 @@ export const TaskSubmissionModal: React.FC<TaskSubmissionModalProps> = ({
     setTeacherFeedback(sub.feedback || '');
   };
 
-  const handleSaveGrade = (submissionId: string) => {
+  const handleSaveGrade = async (submissionId: string) => {
     const num = parseFloat(gradeScore);
     if (isNaN(num) || num < 0 || num > 100) {
       showToast('Nilai harus berupa angka antara 0 hingga 100.', 'error');
       return;
     }
-    const ok = gradeTaskSubmission(submissionId, num, teacherFeedback);
+    const ok = await gradeTaskSubmission(submissionId, num, teacherFeedback);
     if (ok) {
       setGradingSubmissionId(null);
       setGradeScore('');

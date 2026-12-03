@@ -18,6 +18,7 @@ import { StatCard } from '../common/StatCard';
 import { Pagination } from '../common/Pagination';
 import { Task } from '../../types';
 import { TaskModal } from '../tasks/TaskModal';
+import { TaskSubmissionModal } from '../tasks/TaskSubmissionModal';
 
 export const TeacherDashboard: React.FC = () => {
   const {
@@ -59,8 +60,10 @@ export const TeacherDashboard: React.FC = () => {
     );
   };
 
+  const canOwnTask = (task: Task) => currentUser.role === 'admin' || task.createdBy === currentUser.id;
+
   const handleSelectAllTasks = (currentPageTasks: Task[]) => {
-    const selectable = currentPageTasks.map((t) => t.id);
+    const selectable = currentPageTasks.filter(canOwnTask).map((t) => t.id);
     const allSelected = selectable.length > 0 && selectable.every((id) => selectedTaskIds.includes(id));
     if (allSelected) {
       setSelectedTaskIds((prev) => prev.filter((id) => !selectable.includes(id)));
@@ -76,8 +79,8 @@ export const TeacherDashboard: React.FC = () => {
       message: `Apakah Anda yakin ingin menghapus ${selectedTaskIds.length} tugas yang dipilih? Data tugas dan rekap pengerjaan siswa akan dihapus secara permanen.`,
       confirmLabel: `Ya, Hapus (${selectedTaskIds.length} Tugas)`,
       isDestructive: true,
-      onConfirm: () => {
-        deleteMultipleTasks(selectedTaskIds);
+      onConfirm: async () => {
+        await deleteMultipleTasks(selectedTaskIds);
         setSelectedTaskIds([]);
       },
     });
@@ -147,17 +150,21 @@ export const TeacherDashboard: React.FC = () => {
   );
 
   const handleEdit = (task: Task) => {
+    if (!canOwnTask(task)) return;
     setEditingTask(task);
     setIsTaskModalOpen(true);
   };
 
   const handleDelete = (task: Task) => {
+    if (!canOwnTask(task)) return;
     requestConfirm({
       title: 'Hapus Tugas Pelajaran?',
       message: `Apakah Anda yakin ingin menghapus tugas "${task.title}"? Seluruh data pengerjaan siswa akan terhapus.`,
       confirmLabel: 'Hapus Tugas',
       isDestructive: true,
-      onConfirm: () => deleteTask(task.id),
+      onConfirm: async () => {
+        await deleteTask(task.id);
+      },
     });
   };
 
@@ -452,12 +459,14 @@ export const TeacherDashboard: React.FC = () => {
                         }`}
                       >
                         <td className="py-3.5 px-4 text-center">
-                          <input
-                            type="checkbox"
-                            checked={isSelected}
-                            onChange={() => handleToggleSelectTask(task.id)}
-                            className="w-4 h-4 rounded text-[#970747] focus:ring-[#970747] border-[#E9D8E0] cursor-pointer"
-                          />
+                          {canOwnTask(task) && (
+                            <input
+                              type="checkbox"
+                              checked={isSelected}
+                              onChange={() => handleToggleSelectTask(task.id)}
+                              className="w-4 h-4 rounded text-[#970747] focus:ring-[#970747] border-[#E9D8E0] cursor-pointer"
+                            />
+                          )}
                         </td>
                         <td className="py-3.5 px-4 font-bold text-[#29212A] dark:text-[#FCF6F9] max-w-xs truncate">
                           {task.title}
@@ -497,24 +506,28 @@ export const TeacherDashboard: React.FC = () => {
                           <button
                             onClick={() => setViewingTaskDetail(task)}
                             className="p-1.5 rounded-lg text-[#756A73] hover:text-[#29212A] hover:bg-[#F7E5ED]/50 dark:hover:bg-[#181115] transition-colors cursor-pointer"
-                            title="Lihat Detail Tugas"
+                            title="Lihat Detail & Pengumpulan Siswa"
                           >
                             <Eye className="w-4 h-4" />
                           </button>
-                          <button
-                            onClick={() => handleEdit(task)}
-                            className="p-1.5 rounded-lg text-[#756A73] hover:text-[#970747] hover:bg-[#F7E5ED]/50 dark:hover:bg-[#181115] transition-colors cursor-pointer"
-                            title="Edit Tugas"
-                          >
-                            <Edit2 className="w-4 h-4" />
-                          </button>
-                          <button
-                            onClick={() => handleDelete(task)}
-                            className="p-1.5 rounded-lg text-[#756A73] hover:text-[#C43D52] hover:bg-[#FDECEF] transition-colors cursor-pointer"
-                            title="Hapus Tugas"
-                          >
-                            <Trash2 className="w-4 h-4" />
-                          </button>
+                          {canOwnTask(task) && (
+                            <>
+                              <button
+                                onClick={() => handleEdit(task)}
+                                className="p-1.5 rounded-lg text-[#756A73] hover:text-[#970747] hover:bg-[#F7E5ED]/50 dark:hover:bg-[#181115] transition-colors cursor-pointer"
+                                title="Edit Tugas"
+                              >
+                                <Edit2 className="w-4 h-4" />
+                              </button>
+                              <button
+                                onClick={() => handleDelete(task)}
+                                className="p-1.5 rounded-lg text-[#756A73] hover:text-[#C43D52] hover:bg-[#FDECEF] transition-colors cursor-pointer"
+                                title="Hapus Tugas"
+                              >
+                                <Trash2 className="w-4 h-4" />
+                              </button>
+                            </>
+                          )}
                         </td>
                       </tr>
                     );
@@ -667,55 +680,20 @@ export const TeacherDashboard: React.FC = () => {
           setEditingTask(null);
         }}
         initialData={editingTask}
-        onSave={(data) => {
+        onSave={async (data) => {
           if (editingTask) {
-            updateTask(editingTask.id, data);
-          } else {
-            addTask(data);
+            return await updateTask(editingTask.id, data);
           }
+          return await addTask(data);
         }}
       />
 
-      {/* Task Detail Modal */}
+      {/* Task Detail & Submission Grading Modal */}
       {viewingTaskDetail && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-xs animate-in fade-in duration-150">
-          <div className="bg-white dark:bg-[#251A20] rounded-3xl max-w-lg w-full shadow-2xl border border-[#E9D8E0] dark:border-[#442E3B] p-6 space-y-4">
-            <div className="flex items-center justify-between pb-2 border-b border-[#E9D8E0] dark:border-[#442E3B]">
-              <span className="text-[11px] font-bold text-[#970747] dark:text-[#E2568D] uppercase tracking-wider">
-                {viewingTaskDetail.subject}
-              </span>
-              <button onClick={() => setViewingTaskDetail(null)} className="text-[#756A73] hover:text-[#29212A] dark:hover:text-white cursor-pointer text-lg font-bold">
-                &times;
-              </button>
-            </div>
-
-            <h3 className="text-base font-bold text-[#29212A] dark:text-[#FCF6F9]">
-              {viewingTaskDetail.title}
-            </h3>
-
-            <p className="text-xs text-[#756A73] dark:text-[#C5B4BF] leading-relaxed bg-white dark:bg-[#181115] p-3 rounded-2xl border border-[#E9D8E0] dark:border-[#442E3B]">
-              {viewingTaskDetail.description || 'Tidak ada deskripsi rinci.'}
-            </p>
-
-            <div className="space-y-1.5 text-xs text-[#756A73] dark:text-[#C5B4BF]">
-              <p><strong>Batas Waktu:</strong> {new Date(viewingTaskDetail.deadline).toLocaleString('id-ID')}</p>
-              <p><strong>Prioritas:</strong> {viewingTaskDetail.priority.toUpperCase()}</p>
-              <p>
-                <strong>Siswa yang Sudah Mengumpulkan:</strong>{' '}
-                {(viewingTaskDetail.completedByStudentIds || []).length} Siswa
-              </p>
-            </div>
-
-            <div className="flex justify-end pt-2">
-              <button
-                onClick={() => setViewingTaskDetail(null)}
-                className="px-4 py-2 rounded-xl bg-[#970747] hover:bg-[#7D063B] text-white font-bold text-xs cursor-pointer shadow-xs"
-              >
-                Tutup
-              </button>
-            </div>
-          </div>
-        </div>
+        <TaskSubmissionModal
+          task={viewingTaskDetail}
+          onClose={() => setViewingTaskDetail(null)}
+        />
       )}
     </div>
   );

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   CheckSquare,
   Plus,
@@ -17,6 +17,8 @@ import {
   Info,
   X,
   Upload,
+  RefreshCw,
+  User,
 } from 'lucide-react';
 import { useSchoolHub } from '../../context/SchoolHubContext';
 import { Task, Priority, TaskStatus } from '../../types';
@@ -28,6 +30,11 @@ export const TasksPage: React.FC = () => {
   const {
     currentUser,
     tasks,
+    isTasksLoading,
+    tasksError,
+    reloadTasksAndNotifications,
+    selectedTaskIdForDetail,
+    setSelectedTaskIdForDetail,
     addTask,
     updateTask,
     deleteTask,
@@ -61,8 +68,13 @@ export const TasksPage: React.FC = () => {
     );
   };
 
+  // RBAC Permission Check
+  const canManageTasks = currentUser.role === 'guru' || currentUser.role === 'admin';
+  const canModifyTask = (task: Task) =>
+    currentUser.role === 'admin' || (currentUser.role === 'guru' && task.createdBy === currentUser.id);
+
   const handleSelectAllTasksOnPage = (pageTasks: Task[]) => {
-    const selectable = pageTasks.map((t) => t.id);
+    const selectable = pageTasks.filter(canModifyTask).map((t) => t.id);
     const allSelected = selectable.length > 0 && selectable.every((id) => selectedTaskIds.includes(id));
     if (allSelected) {
       setSelectedTaskIds((prev) => prev.filter((id) => !selectable.includes(id)));
@@ -78,8 +90,8 @@ export const TasksPage: React.FC = () => {
       message: `Apakah Anda yakin ingin menghapus ${selectedTaskIds.length} tugas yang dipilih? Tindakan ini akan menghapus tugas dari seluruh akun siswa secara permanen.`,
       confirmLabel: `Ya, Hapus (${selectedTaskIds.length} Tugas)`,
       isDestructive: true,
-      onConfirm: () => {
-        deleteMultipleTasks(selectedTaskIds);
+      onConfirm: async () => {
+        await deleteMultipleTasks(selectedTaskIds);
         setSelectedTaskIds([]);
       },
     });
@@ -89,8 +101,28 @@ export const TasksPage: React.FC = () => {
   const [editingTask, setEditingTask] = useState<Task | null>(null);
   const [viewingDetailTask, setViewingDetailTask] = useState<Task | null>(null);
 
-  // RBAC Permission Check
-  const canManageTasks = currentUser.role === 'guru' || currentUser.role === 'admin';
+  // Open task detail automatically when navigated via Notification click
+  useEffect(() => {
+    if (!selectedTaskIdForDetail) return;
+    const target = tasks.find((t) => t.id === selectedTaskIdForDetail);
+    if (target) {
+      setViewingDetailTask(target);
+      setSelectedTaskIdForDetail(null);
+    } else if (!isTasksLoading) {
+      setSelectedTaskIdForDetail(null);
+    }
+  }, [selectedTaskIdForDetail, tasks, isTasksLoading, setSelectedTaskIdForDetail]);
+
+  // Keep opened detail modal synced with real-time task edits/deletes
+  useEffect(() => {
+    if (!viewingDetailTask) return;
+    const latest = tasks.find((t) => t.id === viewingDetailTask.id);
+    if (!latest) {
+      setViewingDetailTask(null);
+    } else if (latest !== viewingDetailTask) {
+      setViewingDetailTask(latest);
+    }
+  }, [tasks, viewingDetailTask]);
 
   // Deadline evaluation helper
   const getDeadlineInfo = (deadlineStr: string, isCompleted: boolean) => {
@@ -202,8 +234,8 @@ export const TasksPage: React.FC = () => {
     });
 
   const handleEdit = (task: Task) => {
-    if (!canManageTasks) {
-      showToast('Akses ditolak: Siswa tidak memiliki izin untuk mengedit tugas.', 'error');
+    if (!canModifyTask(task)) {
+      showToast('Akses ditolak: Anda hanya dapat mengubah tugas yang Anda buat sendiri.', 'error');
       return;
     }
     setEditingTask(task);
@@ -211,8 +243,8 @@ export const TasksPage: React.FC = () => {
   };
 
   const handleDelete = (task: Task) => {
-    if (!canManageTasks) {
-      showToast('Akses ditolak: Siswa tidak memiliki izin untuk menghapus tugas.', 'error');
+    if (!canModifyTask(task)) {
+      showToast('Akses ditolak: Anda hanya dapat menghapus tugas yang Anda buat sendiri.', 'error');
       return;
     }
     requestConfirm({
@@ -220,7 +252,9 @@ export const TasksPage: React.FC = () => {
       message: `Apakah Anda yakin ingin menghapus tugas "${task.title}"? Aksi ini akan menghapus tugas dari seluruh akun siswa.`,
       confirmLabel: 'Hapus Tugas',
       isDestructive: true,
-      onConfirm: () => deleteTask(task.id),
+      onConfirm: async () => {
+        await deleteTask(task.id);
+      },
     });
   };
 
@@ -278,8 +312,26 @@ export const TasksPage: React.FC = () => {
         <div className="p-3.5 rounded-2xl bg-[#F7E5ED] dark:bg-[#181115] border border-[#E9D8E0] dark:border-[#442E3B] flex items-center gap-3 text-xs text-[#29212A] dark:text-[#FCF6F9]">
           <Info className="w-4 h-4 text-[#970747] dark:text-[#970747] shrink-0" />
           <span>
-            <strong>Hak Akses Siswa:</strong> Anda dapat melihat seluruh daftar tugas, detail materi, serta menandai tugas yang sudah selesai. Perubahan data tugas hanya dapat dilakukan oleh Guru Pengajar atau Admin.
+            <strong>Hak Akses Siswa:</strong> Anda dapat melihat seluruh daftar tugas dari Guru secara real-time, membuka detail materi, serta mengumpulkan jawaban Anda. Perubahan data tugas hanya dapat dilakukan oleh Guru Pengajar atau Admin.
           </span>
+        </div>
+      )}
+
+      {/* Server Error Banner with Retry */}
+      {tasksError && (
+        <div className="p-3.5 rounded-2xl bg-[#FDECEF] dark:bg-[#381B23] border border-[#C43D52]/40 flex items-center justify-between gap-3 text-xs text-[#C43D52] dark:text-[#F48797]">
+          <div className="flex items-center gap-2 font-semibold">
+            <AlertCircle className="w-4 h-4 shrink-0" />
+            <span>{tasksError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={reloadTasksAndNotifications}
+            className="px-3 py-1.5 rounded-xl bg-white dark:bg-[#251A20] border border-[#C43D52]/30 text-[#C43D52] font-bold hover:bg-[#F7E5ED] cursor-pointer flex items-center gap-1.5 shrink-0"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            <span>Muat Ulang</span>
+          </button>
         </div>
       )}
 
@@ -434,14 +486,26 @@ export const TasksPage: React.FC = () => {
 
       {/* Task Cards List */}
       <div className="space-y-3">
-        {filteredTasks.length === 0 ? (
+        {isTasksLoading && tasks.length === 0 ? (
+          <div className="p-12 text-center rounded-3xl bg-white dark:bg-[#251A20] border border-[#E9D8E0] dark:border-[#442E3B] space-y-3 shadow-2xs">
+            <RefreshCw className="w-10 h-10 text-[#970747] animate-spin mx-auto" />
+            <h4 className="text-sm font-bold text-[#29212A] dark:text-[#FCF6F9]">
+              Memuat Daftar Tugas &amp; PR...
+            </h4>
+            <p className="text-xs text-[#756A73] dark:text-[#C5B4BF] max-w-sm mx-auto">
+              Menyinkronkan tugas terbaru dari database sekolah.
+            </p>
+          </div>
+        ) : filteredTasks.length === 0 ? (
           <div className="p-12 text-center rounded-3xl bg-white dark:bg-[#251A20] border border-[#E9D8E0] dark:border-[#442E3B] space-y-3 shadow-2xs">
             <CheckCircle2 className="w-12 h-12 text-[#E9D8E0] dark:text-[#442E3B] mx-auto" />
             <h4 className="text-sm font-bold text-[#29212A] dark:text-[#FCF6F9]">
-              Tidak ada tugas yang sesuai filter
+              {tasks.length === 0 ? 'Belum ada tugas dari Guru' : 'Tidak ada tugas yang sesuai filter'}
             </h4>
             <p className="text-xs text-[#756A73] dark:text-[#C5B4BF] max-w-sm mx-auto">
-              Sesuaikan kata kunci pencarian atau ubah filter status tugas.
+              {tasks.length === 0
+                ? 'Tugas baru yang diberikan Guru akan langsung muncul di halaman ini secara otomatis.'
+                : 'Sesuaikan kata kunci pencarian atau ubah filter status tugas.'}
             </p>
           </div>
         ) : (
@@ -462,7 +526,7 @@ export const TasksPage: React.FC = () => {
               >
                 {/* Left: Checkbox + Info */}
                 <div className="flex items-start gap-3.5 flex-1 min-w-0">
-                  {canManageTasks && (
+                  {canManageTasks && canModifyTask(task) && (
                     <input
                       type="checkbox"
                       checked={selectedTaskIds.includes(task.id)}
@@ -476,31 +540,28 @@ export const TasksPage: React.FC = () => {
                     onClick={() => toggleTaskStatus(task.id)}
                     className={`mt-0.5 w-6 h-6 rounded-xl border-2 flex items-center justify-center shrink-0 transition-colors cursor-pointer ${
                       isCompleted
-                        ? 'bg-[#970747] border-[#970747] text-[#29212A]'
+                        ? 'bg-[#970747] border-[#970747] text-white'
                         : 'border-[#E9D8E0] dark:border-[#442E3B] hover:border-[#970747]'
                     }`}
                     title={isCompleted ? 'Batalkan Status Selesai' : 'Tandai Tugas Selesai'}
                   >
-                    {isCompleted && <CheckSquare className="w-4 h-4 text-[#29212A]" />}
+                    {isCompleted && <CheckSquare className="w-4 h-4 text-white" />}
                   </button>
 
                   <div className="space-y-1.5 flex-1 min-w-0">
                     <div className="flex flex-wrap items-center gap-2">
-                      <span className="text-[11px] font-bold text-[#970747] dark:text-[#970747] uppercase tracking-wider">
+                      <span className="text-[11px] font-bold text-[#970747] dark:text-[#E2568D] uppercase tracking-wider">
                         {task.subject}
                       </span>
                       {getPriorityBadge(task.priority)}
                       <span className={`text-[10px] px-2.5 py-0.5 rounded-full ${deadlineInfo.badgeClass}`}>
                         {deadlineInfo.label}
                       </span>
-                      <span className="text-[10px] text-[#756A73] dark:text-[#C5B4BF]">
-                        Oleh: {task.creatorName} ({task.creatorRole})
-                      </span>
                     </div>
 
                     <h3
                       onClick={() => setViewingDetailTask(task)}
-                      className={`text-sm sm:text-base font-bold text-[#29212A] dark:text-[#FCF6F9] leading-snug cursor-pointer hover:text-[#970747] dark:hover:text-[#970747] transition-colors ${
+                      className={`text-sm sm:text-base font-bold text-[#29212A] dark:text-[#FCF6F9] leading-snug cursor-pointer hover:text-[#970747] dark:hover:text-[#E2568D] transition-colors ${
                         isCompleted ? 'line-through text-[#756A73] dark:text-[#C5B4BF]' : ''
                       }`}
                     >
@@ -513,9 +574,22 @@ export const TasksPage: React.FC = () => {
                       </p>
                     )}
 
-                    <div className="flex items-center gap-2 text-[11px] text-[#756A73] dark:text-[#C5B4BF] font-mono pt-0.5">
-                      <Clock className="w-3.5 h-3.5" />
-                      <span>
+                    <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-[#756A73] dark:text-[#C5B4BF] pt-0.5">
+                      <span className="inline-flex items-center gap-1 font-semibold text-[#29212A] dark:text-[#FCF6F9]">
+                        <User className="w-3.5 h-3.5 text-[#970747]" />
+                        Guru: {task.creatorName}
+                      </span>
+                      <span className="inline-flex items-center gap-1">
+                        <Calendar className="w-3.5 h-3.5 text-[#756A73]" />
+                        Diberikan:{' '}
+                        {new Date(task.createdAt).toLocaleDateString('id-ID', {
+                          day: 'numeric',
+                          month: 'short',
+                          year: 'numeric',
+                        })}
+                      </span>
+                      <span className="inline-flex items-center gap-1 font-mono">
+                        <Clock className="w-3.5 h-3.5 text-[#970747]" />
                         Deadline:{' '}
                         {new Date(task.deadline).toLocaleDateString('id-ID', {
                           weekday: 'long',
@@ -574,8 +648,8 @@ export const TasksPage: React.FC = () => {
                     <Eye className="w-4 h-4" />
                   </button>
 
-                  {/* CRITICAL REQUIREMENT: Edit and Delete buttons MUST NOT be rendered on role Siswa */}
-                  {canManageTasks && (
+                  {/* CRITICAL REQUIREMENT: Edit and Delete buttons MUST NOT be rendered on role Siswa, and Guru only edits/deletes own tasks */}
+                  {canModifyTask(task) && (
                     <>
                       <button
                         onClick={() => handleEdit(task)}
@@ -624,12 +698,11 @@ export const TasksPage: React.FC = () => {
             setEditingTask(null);
           }}
           initialData={editingTask}
-          onSave={(data) => {
+          onSave={async (data) => {
             if (editingTask) {
-              updateTask(editingTask.id, data);
-            } else {
-              addTask(data);
+              return await updateTask(editingTask.id, data);
             }
+            return await addTask(data);
           }}
         />
       )}
