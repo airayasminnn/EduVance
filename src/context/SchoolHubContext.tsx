@@ -105,7 +105,16 @@ interface SchoolHubContextType {
   loginAdmin: (username: string, password: string, rememberMe?: boolean) => Promise<{ success: boolean; reason?: 'not_found' | 'wrong_password' | 'not_admin'; message?: string }>;
   refreshAdminAccounts: () => Promise<boolean>;
   logout: () => void;
-  registerUser: (userData: Partial<UserProfile> & { name: string; username: string; email: string; password?: string; role: UserRole }) => Promise<boolean>;
+  registerUser: (
+    userData: Partial<UserProfile> & {
+      name: string;
+      username: string;
+      email: string;
+      password?: string;
+      confirmPassword?: string;
+      role: UserRole;
+    }
+  ) => Promise<{ success: boolean; message?: string }>;
   createAdminManagedAccount: (userData: Partial<UserProfile> & { name: string; username: string; email: string; password: string; role: UserRole }) => Promise<boolean>;
   updateCurrentProfile: (updated: Partial<UserProfile>) => Promise<boolean>;
   changePassword: (oldPass: string, newPass: string) => boolean;
@@ -577,67 +586,82 @@ export const SchoolHubProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     setActivityLogs((prev) => [newLog, ...prev.slice(0, 39)]); // keep last 40
   };
 
-  // Auth: Public Registration (Guru & Siswa ONLY — Admin username & role forbidden)
+  // Auth: Public Registration (Guru & Siswa ONLY — Admin username & role forbidden, persisted to DB)
   const registerUser = async (
-    userData: Partial<UserProfile> & { name: string; username: string; email: string; password?: string; role: UserRole }
-  ): Promise<boolean> => {
-    if (userData.role === 'admin') {
-      showToast('Akses ditolak: Pendaftaran akun Administrator hanya dapat dilakukan oleh administrator terotorisasi.', 'error');
-      return false;
+    userData: Partial<UserProfile> & {
+      name: string;
+      username: string;
+      email: string;
+      password?: string;
+      confirmPassword?: string;
+      role: UserRole;
+    }
+  ): Promise<{ success: boolean; message?: string }> => {
+    if (userData.role === 'admin' || (userData.role !== 'guru' && userData.role !== 'siswa')) {
+      const msg = 'Akses ditolak: Pendaftaran akun Administrator hanya dapat dilakukan oleh administrator terotorisasi.';
+      showToast(msg, 'error');
+      return { success: false, message: msg };
+    }
+
+    if (!userData.name || !userData.name.trim()) {
+      const msg = 'Nama lengkap wajib diisi.';
+      showToast(msg, 'error');
+      return { success: false, message: msg };
     }
 
     const usernameCheck = validateUsernameForRole(userData.username, userData.role);
     if (!usernameCheck.isValid) {
-      showToast(usernameCheck.error || 'Username tidak valid.', 'error');
-      return false;
+      const msg = usernameCheck.error || 'Username tidak valid.';
+      showToast(msg, 'error');
+      return { success: false, message: msg };
     }
 
     const emailValidation = validateSchoolEmail(userData.email);
     if (!emailValidation.isValid) {
-      showToast(emailValidation.error || `Email sekolah harus berakhiran @${SCHOOL_DOMAIN}.`, 'error');
-      return false;
+      const msg = emailValidation.error || `Email sekolah harus berakhiran @${SCHOOL_DOMAIN}.`;
+      showToast(msg, 'error');
+      return { success: false, message: msg };
     }
 
     const cleanUsername = usernameCheck.cleanUsername;
     const cleanEmail = userData.email.trim().toLowerCase();
 
-    // Prevent collision with any Admin username or existing user
-    const adminUsernameCollision = accounts.some(
-      (acc) => acc.role === 'admin' && acc.username.toLowerCase() === cleanUsername
-    );
-    if (adminUsernameCollision || isReservedAdminUsername(cleanUsername)) {
-      showToast('Username tersebut dikhususkan untuk Administrator dan tidak boleh digunakan oleh Guru atau Siswa.', 'error');
-      return false;
-    }
-
-    const emailExists = accounts.some((acc) => acc.email.toLowerCase() === cleanEmail);
-    if (emailExists) {
-      showToast('Email sudah terdaftar. Silakan gunakan email lain atau login.', 'error');
-      return false;
-    }
-
-    const usernameExists = accounts.some((acc) => acc.username.toLowerCase() === cleanUsername);
-    if (usernameExists) {
-      showToast('Username sudah digunakan. Silakan pilih username lain.', 'error');
-      return false;
+    if (isReservedAdminUsername(cleanUsername)) {
+      const msg = 'Username tersebut dikhususkan untuk Administrator dan tidak boleh digunakan oleh Guru atau Siswa.';
+      showToast(msg, 'error');
+      return { success: false, message: msg };
     }
 
     const rawPassword = userData.password || '';
     if (rawPassword.length < 6) {
-      showToast('Kata sandi minimal 6 karakter.', 'error');
-      return false;
+      const msg = 'Kata sandi minimal 6 karakter.';
+      showToast(msg, 'error');
+      return { success: false, message: msg };
+    }
+
+    if (userData.confirmPassword !== undefined && rawPassword !== userData.confirmPassword) {
+      const msg = 'Konfirmasi kata sandi tidak cocok.';
+      showToast(msg, 'error');
+      return { success: false, message: msg };
     }
 
     const apiRes = await registerSchoolUserApi({
       ...userData,
+      name: userData.name.trim(),
       username: cleanUsername,
       email: cleanEmail,
       password: rawPassword,
+      confirmPassword: userData.confirmPassword,
     });
 
-    if (!apiRes.ok && !apiRes.offlineFallback) {
-      showToast(apiRes.message || 'Registrasi gagal.', 'error');
-      return false;
+    if (!apiRes.ok || !apiRes.user) {
+      const msg =
+        apiRes.message ||
+        (apiRes.offlineFallback
+          ? 'Tidak dapat terhubung ke server database saat mendaftar. Pastikan server aktif dan coba kembali.'
+          : 'Registrasi gagal disimpan ke server. Silakan periksa kembali data Anda.');
+      showToast(msg, 'error');
+      return { success: false, message: msg };
     }
 
     const securedPassword = hashPassword(rawPassword);
@@ -649,46 +673,42 @@ export const SchoolHubProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     };
 
     const newAccount: UserProfile = {
-      ...(apiRes.user || {}),
-      id: apiRes.user?.id || `usr_${userData.role}_${Date.now()}`,
-      name: userData.name.trim(),
-      username: cleanUsername,
-      email: cleanEmail,
+      ...apiRes.user,
+      id: apiRes.user.id,
+      name: apiRes.user.name || userData.name.trim(),
+      username: apiRes.user.username || cleanUsername,
+      email: apiRes.user.email || cleanEmail,
       password: securedPassword,
-      avatar: apiRes.user?.avatar || defaultAvatars[userData.role],
-      customAvatar: null,
-      role: userData.role,
-      createdAt: apiRes.user?.createdAt || new Date().toISOString(),
-      grade: userData.grade || (userData.role === 'siswa' ? 'X RPL 1' : undefined),
-      major: userData.major || (userData.role === 'siswa' ? 'Rekayasa Perangkat Lunak' : undefined),
-      school: SCHOOL_NAME,
-      nisn: userData.nisn || (userData.role === 'siswa' ? `00${Math.floor(10000000 + Math.random() * 90000000)}` : undefined),
-      streakDays: userData.role === 'siswa' ? 1 : undefined,
-      totalStudyHours: userData.role === 'siswa' ? 0 : undefined,
-      completedTasksCount: 0,
-      pomodoroSessionsCount: 0,
-      subjectTaught: userData.role === 'guru' ? userData.subjectTaught?.trim() : undefined,
-      nip: userData.role === 'guru' ? userData.nip : undefined,
-      notificationsEnabled: {
-        email: true,
-        deadlineReminder: true,
-        scheduleAlert: true,
-        schoolInfo: true,
-      },
+      avatar: apiRes.user.avatar || defaultAvatars[apiRes.user.role || userData.role],
+      customAvatar: apiRes.user.customAvatar ?? null,
+      role: apiRes.user.role,
+      createdAt: apiRes.user.createdAt || new Date().toISOString(),
+      school: apiRes.user.school || SCHOOL_NAME,
     };
 
     if (apiRes.token) {
       authTokenRef.current = apiRes.token;
       setAuthToken(apiRes.token);
     }
-    setAccounts((prev) => [...prev, newAccount]);
+    setAccounts((prev) => [
+      ...prev.filter(
+        (acc) =>
+          acc.id !== newAccount.id &&
+          acc.username.toLowerCase() !== newAccount.username.toLowerCase() &&
+          acc.email.toLowerCase() !== newAccount.email.toLowerCase()
+      ),
+      newAccount,
+    ]);
+    setIsAdminVerified(false);
     setCurrentUser(newAccount);
     setIsLoggedIn(true);
     setActivePage('dashboard');
+    localStorage.setItem('schoolhub_auth_session_v2', 'true');
 
+    const successMessage = `Registrasi berhasil! Selamat datang di SchoolHub ${SCHOOL_NAME}, ${newAccount.name} (${newAccount.role.toUpperCase()}).`;
     logActivity(`Pendaftaran akun baru ${SCHOOL_NAME} sebagai ${newAccount.role.toUpperCase()}`, 'auth');
-    showToast(`Registrasi berhasil! Selamat datang di SchoolHub ${SCHOOL_NAME}, ${newAccount.name} (${newAccount.role.toUpperCase()}).`, 'success');
-    return true;
+    showToast(successMessage, 'success');
+    return { success: true, message: successMessage };
   };
 
   // Auth: Admin-only secure account creation (can create admin, guru, or siswa)

@@ -1000,122 +1000,148 @@ app.post('/api/auth/login', (req: Request, res: Response): void => {
 
 // API Endpoint: Public Registration (Guru & Siswa ONLY — Admin registration strictly forbidden)
 app.post('/api/auth/register', (req: Request, res: Response): void => {
-  const { name, username, email, password, role, grade, major, subjectTaught, nisn, nip } = req.body || {};
+  try {
+    const {
+      name,
+      username,
+      email,
+      password,
+      confirmPassword,
+      role,
+      grade,
+      major,
+      subjectTaught,
+      nisn,
+      nip,
+    } = req.body || {};
 
-  if (role === 'admin' || (role !== 'guru' && role !== 'siswa')) {
-    res.status(403).json({
-      success: false,
-      message: 'Akses ditolak: Registrasi publik hanya tersedia untuk role Guru dan Siswa. Akun Admin tidak dapat didaftarkan melalui formulir publik.',
+    if (role === 'admin' || (role !== 'guru' && role !== 'siswa')) {
+      res.status(403).json({
+        success: false,
+        message: 'Akses ditolak: Registrasi publik hanya tersedia untuk role Guru dan Siswa. Akun Admin tidak dapat didaftarkan melalui formulir publik.',
+      });
+      return;
+    }
+
+    if (!name || typeof name !== 'string' || !name.trim()) {
+      res.status(400).json({ success: false, message: 'Nama lengkap wajib diisi.' });
+      return;
+    }
+
+    const usernameCheck = validateBackendUsernameForRole(username, role);
+    if (!usernameCheck.isValid) {
+      const status = typeof username === 'string' && isReservedAdminUsername(username) ? 403 : 400;
+      res.status(status).json({ success: false, message: usernameCheck.error });
+      return;
+    }
+
+    if (typeof email !== 'string') {
+      res.status(400).json({ success: false, message: 'Alamat email wajib diisi.' });
+      return;
+    }
+    const emailCheck = validateBackendSchoolEmail(email);
+    if (!emailCheck.isValid) {
+      res.status(400).json({ success: false, message: emailCheck.error });
+      return;
+    }
+
+    if (!password || typeof password !== 'string' || password.length < 6) {
+      res.status(400).json({ success: false, message: 'Kata sandi minimal 6 karakter.' });
+      return;
+    }
+
+    if (confirmPassword !== undefined && confirmPassword !== password) {
+      res.status(400).json({ success: false, message: 'Konfirmasi kata sandi tidak cocok.' });
+      return;
+    }
+
+    // Prevent collision with any existing username (especially Admin usernames) or email
+    const adminCollision = dbState.users.some(
+      (u) => u.role === 'admin' && u.username.toLowerCase() === usernameCheck.cleanUsername
+    );
+    if (adminCollision) {
+      res.status(403).json({
+        success: false,
+        message: 'Username tersebut milik akun Admin dan tidak boleh digunakan oleh Guru atau Siswa.',
+      });
+      return;
+    }
+
+    const usernameExists = dbState.users.some(
+      (u) => u.username.toLowerCase() === usernameCheck.cleanUsername
+    );
+    if (usernameExists) {
+      res.status(409).json({
+        success: false,
+        message: 'Username sudah digunakan oleh pengguna lain. Silakan pilih username lain.',
+      });
+      return;
+    }
+
+    const emailExists = dbState.users.some(
+      (u) => u.email.toLowerCase() === emailCheck.cleanEmail
+    );
+    if (emailExists) {
+      res.status(409).json({
+        success: false,
+        message: 'Email sudah terdaftar. Silakan gunakan email lain atau login.',
+      });
+      return;
+    }
+
+    const validRole: 'guru' | 'siswa' = role;
+
+    const defaultAvatars: Record<'guru' | 'siswa', string> = {
+      siswa: 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=300&q=80',
+      guru: 'https://images.unsplash.com/photo-1573496359142-b8d87734a5a2?auto=format&fit=crop&w=300&q=80',
+    };
+
+    const newUser: StoredUser = {
+      id: `usr_${validRole}_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+      name: name.trim(),
+      username: usernameCheck.cleanUsername,
+      email: emailCheck.cleanEmail,
+      passwordHash: hashPasswordScrypt(password),
+      avatar: defaultAvatars[validRole],
+      customAvatar: null,
+      role: validRole,
+      createdAt: new Date().toISOString(),
+      grade: role === 'siswa' ? (typeof grade === 'string' && grade.trim() ? grade.trim() : 'X RPL 1') : undefined,
+      major: role === 'siswa' ? (typeof major === 'string' && major.trim() ? major.trim() : 'Rekayasa Perangkat Lunak') : undefined,
+      school: SCHOOL_NAME,
+      nisn: role === 'siswa' ? (typeof nisn === 'string' && nisn.trim() ? nisn.trim() : `00${Math.floor(10000000 + Math.random() * 90000000)}`) : undefined,
+      streakDays: role === 'siswa' ? 1 : undefined,
+      totalStudyHours: role === 'siswa' ? 0 : undefined,
+      completedTasksCount: 0,
+      pomodoroSessionsCount: 0,
+      subjectTaught: role === 'guru' && typeof subjectTaught === 'string' && subjectTaught.trim() ? subjectTaught.trim() : undefined,
+      nip: role === 'guru' && typeof nip === 'string' && nip.trim() ? nip.trim() : undefined,
+      notificationsEnabled: {
+        email: true,
+        deadlineReminder: true,
+        scheduleAlert: true,
+        schoolInfo: true,
+      },
+    };
+
+    dbState.users.push(newUser);
+    persistDb();
+
+    const token = signAuthToken(newUser);
+    setSessionCookie(res, req, token);
+    res.status(201).json({
+      success: true,
+      token,
+      user: sanitizeUser(newUser),
+      message: `Registrasi berhasil! Akun ${role.toUpperCase()} telah aktif.`,
     });
-    return;
-  }
-
-  if (!name || typeof name !== 'string' || !name.trim()) {
-    res.status(400).json({ success: false, message: 'Nama lengkap wajib diisi.' });
-    return;
-  }
-
-  const usernameCheck = validateBackendUsernameForRole(username, role);
-  if (!usernameCheck.isValid) {
-    res.status(403).json({ success: false, message: usernameCheck.error });
-    return;
-  }
-
-  if (typeof email !== 'string') {
-    res.status(400).json({ success: false, message: 'Alamat email wajib diisi.' });
-    return;
-  }
-  const emailCheck = validateBackendSchoolEmail(email);
-  if (!emailCheck.isValid) {
-    res.status(400).json({ success: false, message: emailCheck.error });
-    return;
-  }
-
-  if (!password || typeof password !== 'string' || password.length < 6) {
-    res.status(400).json({ success: false, message: 'Kata sandi minimal 6 karakter.' });
-    return;
-  }
-
-  // Prevent collision with any existing username (especially Admin usernames) or email
-  const adminCollision = dbState.users.some(
-    (u) => u.role === 'admin' && u.username.toLowerCase() === usernameCheck.cleanUsername
-  );
-  if (adminCollision) {
-    res.status(403).json({
+  } catch (err) {
+    console.error('[POST /api/auth/register] Failed to register user:', err);
+    res.status(500).json({
       success: false,
-      message: 'Username tersebut milik akun Admin dan tidak boleh digunakan oleh Guru atau Siswa.',
+      message: 'Terjadi kesalahan pada server database saat mendaftarkan akun. Silakan coba kembali.',
     });
-    return;
   }
-
-  const usernameExists = dbState.users.some(
-    (u) => u.username.toLowerCase() === usernameCheck.cleanUsername
-  );
-  if (usernameExists) {
-    res.status(409).json({
-      success: false,
-      message: 'Username sudah digunakan oleh pengguna lain. Silakan pilih username lain.',
-    });
-    return;
-  }
-
-  const emailExists = dbState.users.some(
-    (u) => u.email.toLowerCase() === emailCheck.cleanEmail
-  );
-  if (emailExists) {
-    res.status(409).json({
-      success: false,
-      message: 'Email sudah terdaftar. Silakan gunakan email lain atau login.',
-    });
-    return;
-  }
-
-  const validRole: 'guru' | 'siswa' = role;
-
-  const defaultAvatars: Record<'guru' | 'siswa', string> = {
-    siswa: 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=300&q=80',
-    guru: 'https://images.unsplash.com/photo-1573496359142-b8d87734a5a2?auto=format&fit=crop&w=300&q=80',
-  };
-
-  const newUser: StoredUser = {
-    id: `usr_${validRole}_${Date.now()}`,
-    name: name.trim(),
-    username: usernameCheck.cleanUsername,
-    email: emailCheck.cleanEmail,
-    passwordHash: hashPasswordScrypt(password),
-    avatar: defaultAvatars[validRole],
-    customAvatar: null,
-    role: validRole,
-    createdAt: new Date().toISOString(),
-    grade: role === 'siswa' ? (typeof grade === 'string' && grade.trim() ? grade.trim() : 'X RPL 1') : undefined,
-    major: role === 'siswa' ? (typeof major === 'string' && major.trim() ? major.trim() : 'Rekayasa Perangkat Lunak') : undefined,
-    school: SCHOOL_NAME,
-    nisn: role === 'siswa' ? (nisn || `00${Math.floor(10000000 + Math.random() * 90000000)}`) : undefined,
-    streakDays: role === 'siswa' ? 1 : undefined,
-    totalStudyHours: role === 'siswa' ? 0 : undefined,
-    completedTasksCount: 0,
-    pomodoroSessionsCount: 0,
-    subjectTaught: role === 'guru' && typeof subjectTaught === 'string' ? subjectTaught.trim() : undefined,
-    nip: role === 'guru' ? nip : undefined,
-    notificationsEnabled: {
-      email: true,
-      deadlineReminder: true,
-      scheduleAlert: true,
-      schoolInfo: true,
-    },
-  };
-
-  dbState.users.push(newUser);
-  persistDb();
-
-  const token = signAuthToken(newUser);
-  setSessionCookie(res, req, token);
-  res.status(201).json({
-    success: true,
-    token,
-    user: sanitizeUser(newUser),
-    message: `Registrasi berhasil! Akun ${role.toUpperCase()} telah aktif.`,
-  });
 });
 
 // API Endpoint: Authenticated Profile Update (Prevents role escalation & Admin username hijacking)

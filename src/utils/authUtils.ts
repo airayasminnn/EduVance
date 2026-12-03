@@ -297,7 +297,14 @@ export const loginAdminUserApi = async (
 };
 
 export const registerSchoolUserApi = async (
-  payload: Partial<UserProfile> & { name: string; username: string; email: string; password: string; role: UserRole }
+  payload: Partial<UserProfile> & {
+    name: string;
+    username: string;
+    email: string;
+    password: string;
+    confirmPassword?: string;
+    role: UserRole;
+  }
 ): Promise<AuthApiResult> => {
   try {
     const res = await fetch('/api/auth/register', {
@@ -307,15 +314,25 @@ export const registerSchoolUserApi = async (
       body: JSON.stringify(payload),
     });
     const data = await safeParseJson(res);
+    const ok = res.ok && Boolean(data.success);
     return {
-      ok: res.ok && Boolean(data.success),
+      ok,
       status: res.status,
-      message: data.message,
+      message:
+        typeof data.message === 'string' && data.message.trim()
+          ? data.message
+          : !ok
+          ? `Registrasi gagal diproses server (HTTP ${res.status}).`
+          : undefined,
       token: data.token,
       user: data.user,
     };
   } catch {
-    return { ok: false, offlineFallback: true, message: 'Server tidak merespons.' };
+    return {
+      ok: false,
+      offlineFallback: true,
+      message: 'Tidak dapat terhubung ke server untuk memproses registrasi. Pastikan server aktif dan coba lagi.',
+    };
   }
 };
 

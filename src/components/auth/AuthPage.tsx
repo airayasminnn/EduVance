@@ -136,10 +136,18 @@ export const AuthPage: React.FC = () => {
   // Guru Registration handler
   const handleGuruRegisterSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSubmittingAuth) return;
     setErrorMsg('');
     setSuccessMsg('');
 
-    if (!guruName.trim() || !guruUsername.trim() || !guruEmail.trim() || !guruPassword || !guruSubject.trim()) {
+    if (
+      !guruName.trim() ||
+      !guruUsername.trim() ||
+      !guruEmail.trim() ||
+      !guruPassword ||
+      !guruConfirmPassword ||
+      !guruSubject.trim()
+    ) {
       setErrorMsg('Mohon lengkapi seluruh kolom formulir Guru.');
       return;
     }
@@ -168,18 +176,21 @@ export const AuthPage: React.FC = () => {
 
     setIsSubmittingAuth(true);
     try {
-      const success = await registerUser({
+      const result = await registerUser({
         name: guruName.trim(),
         username: usernameCheck.cleanUsername,
         email: guruEmail.trim().toLowerCase(),
         password: guruPassword,
+        confirmPassword: guruConfirmPassword,
         role: 'guru',
         subjectTaught: guruSubject.trim(),
         nip: `1985${Math.floor(10000000000000 + Math.random() * 90000000000000)}`,
       });
 
-      if (success) {
-        setSuccessMsg('Registrasi Guru berhasil! Akun resmi Anda telah aktif.');
+      if (result.success) {
+        setSuccessMsg(result.message || 'Registrasi Guru berhasil! Akun resmi Anda telah aktif.');
+      } else {
+        setErrorMsg(result.message || 'Registrasi Guru gagal. Silakan periksa kembali data Anda.');
       }
     } finally {
       setIsSubmittingAuth(false);
@@ -189,10 +200,19 @@ export const AuthPage: React.FC = () => {
   // Siswa Registration handler
   const handleSiswaRegisterSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSubmittingAuth) return;
     setErrorMsg('');
     setSuccessMsg('');
 
-    if (!siswaName.trim() || !siswaUsername.trim() || !siswaEmail.trim() || !siswaPassword || !siswaGrade || !siswaMajor) {
+    if (
+      !siswaName.trim() ||
+      !siswaUsername.trim() ||
+      !siswaEmail.trim() ||
+      !siswaPassword ||
+      !siswaConfirmPassword ||
+      !siswaGrade ||
+      !siswaMajor
+    ) {
       setErrorMsg('Mohon lengkapi seluruh kolom formulir Siswa.');
       return;
     }
@@ -221,19 +241,22 @@ export const AuthPage: React.FC = () => {
 
     setIsSubmittingAuth(true);
     try {
-      const success = await registerUser({
+      const result = await registerUser({
         name: siswaName.trim(),
         username: usernameCheck.cleanUsername,
         email: siswaEmail.trim().toLowerCase(),
         password: siswaPassword,
+        confirmPassword: siswaConfirmPassword,
         role: 'siswa',
         grade: siswaGrade,
         major: siswaMajor,
         nisn: `00${Math.floor(10000000 + Math.random() * 90000000)}`,
       });
 
-      if (success) {
-        setSuccessMsg('Registrasi Siswa berhasil! Akun resmi Anda telah aktif.');
+      if (result.success) {
+        setSuccessMsg(result.message || 'Registrasi Siswa berhasil! Akun resmi Anda telah aktif.');
+      } else {
+        setErrorMsg(result.message || 'Registrasi Siswa gagal. Silakan periksa kembali data Anda.');
       }
     } finally {
       setIsSubmittingAuth(false);
@@ -733,7 +756,7 @@ export const AuthPage: React.FC = () => {
         {/* 4. FORMULIR DAFTAR GURU */}
         {/* ========================================================= */}
         {authMode === 'register_guru' && (
-          <form onSubmit={handleGuruRegisterSubmit} className="space-y-3.5 text-xs">
+          <form onSubmit={handleGuruRegisterSubmit} noValidate className="space-y-3.5 text-xs">
             <div className="p-3 rounded-2xl bg-[#F7E5ED]/50 dark:bg-[#181115] border border-[#E9D8E0] dark:border-[#442E3B] text-[#756A73] dark:text-[#C5B4BF] flex items-start gap-2.5">
               <Briefcase className="w-4 h-4 shrink-0 mt-0.5 text-[#970747] dark:text-[#E2568D]" />
               <p className="text-[11px] leading-relaxed">
@@ -889,7 +912,7 @@ export const AuthPage: React.FC = () => {
         {/* 5. FORMULIR DAFTAR SISWA */}
         {/* ========================================================= */}
         {authMode === 'register_siswa' && (
-          <form onSubmit={handleSiswaRegisterSubmit} className="space-y-3.5 text-xs">
+          <form onSubmit={handleSiswaRegisterSubmit} noValidate className="space-y-3.5 text-xs">
             <div className="p-3 rounded-2xl bg-[#F7E5ED]/50 dark:bg-[#181115] border border-[#E9D8E0] dark:border-[#442E3B] text-[#756A73] dark:text-[#C5B4BF] flex items-start gap-2.5">
               <BookOpen className="w-4 h-4 shrink-0 mt-0.5 text-[#970747] dark:text-[#E2568D]" />
               <p className="text-[11px] leading-relaxed">
