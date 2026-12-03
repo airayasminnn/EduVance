@@ -202,23 +202,92 @@ export interface AuthApiResult {
   ok: boolean;
   offlineFallback?: boolean;
   status?: number;
+  errorCategory?:
+    | 'ENDPOINT_NOT_FOUND'
+    | 'BACKEND_UNREACHABLE'
+    | 'DEPLOYMENT_CONFIG_ERROR'
+    | 'ROUTING_ERROR'
+    | 'VALIDATION_ERROR'
+    | 'SERVER_ERROR';
   message?: string;
   token?: string;
   user?: UserProfile;
 }
+
+const getRawApiBaseUrl = (): string => {
+  const env = (import.meta as unknown as { env?: Record<string, string | undefined> }).env;
+  return (env?.VITE_API_URL || env?.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
+};
+
+export const API_BASE_URL = getRawApiBaseUrl();
+
+export const buildApiUrl = (endpoint: string): string => {
+  const normalizedEndpoint = endpoint.startsWith('/') ? endpoint : `/${endpoint}`;
+  if (!API_BASE_URL) return normalizedEndpoint;
+  if (API_BASE_URL.endsWith('/api') && normalizedEndpoint.startsWith('/api/')) {
+    return `${API_BASE_URL}${normalizedEndpoint.slice(4)}`;
+  }
+  return `${API_BASE_URL}${normalizedEndpoint}`;
+};
+
+const isLocalhostUrl = (url: string): boolean =>
+  /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?(\/|$)/i.test(url);
+
+const isDeployedOrigin = (): boolean => {
+  if (typeof window === 'undefined') return false;
+  const host = window.location.hostname;
+  return host !== 'localhost' && host !== '127.0.0.1';
+};
+
+type ApiErrorCategory = NonNullable<AuthApiResult['errorCategory']>;
+
+const classifyHttpError = (
+  res: globalThis.Response,
+  data: Record<string, any>
+): ApiErrorCategory => {
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
+  if (isDeployedOrigin() && API_BASE_URL && isLocalhostUrl(API_BASE_URL)) {
+    return 'DEPLOYMENT_CONFIG_ERROR';
+  }
+  if (res.status === 404) {
+    if (!contentType.includes('application/json')) {
+      return 'DEPLOYMENT_CONFIG_ERROR';
+    }
+    return data.code === 'ROUTING_ERROR' ? 'ROUTING_ERROR' : 'ENDPOINT_NOT_FOUND';
+  }
+  if (res.status === 400 || res.status === 401 || res.status === 403 || res.status === 409 || res.status === 422) {
+    return 'VALIDATION_ERROR';
+  }
+  return 'SERVER_ERROR';
+};
+
+const logApiCall = (details: {
+  method: string;
+  endpoint: string;
+  url: string;
+  status: number | 'NETWORK_ERROR';
+  category?: ApiErrorCategory;
+  message?: string;
+}) => {
+  if (details.status === 'NETWORK_ERROR' || (typeof details.status === 'number' && details.status >= 400)) {
+    console.error('[SchoolHub API Debug]', details);
+  } else {
+    console.info('[SchoolHub API Debug]', details);
+  }
+};
 
 export const syncBootstrapApi = async (
   accounts: UserProfile[],
   schedules: ScheduleItem[]
 ): Promise<{ ok: boolean; schedules?: ScheduleItem[] }> => {
   try {
-    const res = await fetch('/api/sync/bootstrap', {
+    const res = await fetch(buildApiUrl('/api/sync/bootstrap'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ accounts, schedules }),
     });
     if (!res.ok) return { ok: false };
-    const data = await res.json();
+    const data = await safeParseJson(res);
     return { ok: true, schedules: Array.isArray(data.schedules) ? data.schedules : undefined };
   } catch {
     return { ok: false };
@@ -252,23 +321,37 @@ export const loginSchoolUserApi = async (
   identifier: string,
   password: string
 ): Promise<AuthApiResult> => {
+  const endpoint = '/api/auth/login';
+  const url = buildApiUrl(endpoint);
   try {
-    const res = await fetch('/api/auth/login', {
+    const res = await fetch(url, {
       method: 'POST',
       credentials: 'include',
       headers: buildApiHeaders(null, true),
       body: JSON.stringify({ identifier, password }),
     });
     const data = await safeParseJson(res);
+    const ok = res.ok && Boolean(data.success);
+    const category = ok ? undefined : classifyHttpError(res, data);
+    const msg =
+      typeof data.message === 'string' && data.message.trim()
+        ? data.message
+        : !ok
+        ? `Login gagal diproses server (HTTP ${res.status}).`
+        : undefined;
+    logApiCall({ method: 'POST', endpoint, url, status: res.status, category, message: msg });
     return {
-      ok: res.ok && Boolean(data.success),
+      ok,
       status: res.status,
-      message: data.message,
+      errorCategory: category,
+      message: msg,
       token: data.token,
       user: data.user,
     };
   } catch {
-    return { ok: false, offlineFallback: true, message: 'Server tidak merespons.' };
+    const msg = 'Server backend tidak dapat dijangkau saat login. Periksa koneksi atau konfigurasi VITE_API_URL.';
+    logApiCall({ method: 'POST', endpoint, url, status: 'NETWORK_ERROR', category: 'BACKEND_UNREACHABLE', message: msg });
+    return { ok: false, offlineFallback: true, errorCategory: 'BACKEND_UNREACHABLE', message: msg };
   }
 };
 
@@ -276,23 +359,37 @@ export const loginAdminUserApi = async (
   username: string,
   password: string
 ): Promise<AuthApiResult> => {
+  const endpoint = '/api/auth/admin/login';
+  const url = buildApiUrl(endpoint);
   try {
-    const res = await fetch('/api/auth/admin/login', {
+    const res = await fetch(url, {
       method: 'POST',
       credentials: 'include',
       headers: buildApiHeaders(null, true),
       body: JSON.stringify({ username, password }),
     });
     const data = await safeParseJson(res);
+    const ok = res.ok && Boolean(data.success);
+    const category = ok ? undefined : classifyHttpError(res, data);
+    const msg =
+      typeof data.message === 'string' && data.message.trim()
+        ? data.message
+        : !ok
+        ? `Login Admin gagal diproses server (HTTP ${res.status}).`
+        : undefined;
+    logApiCall({ method: 'POST', endpoint, url, status: res.status, category, message: msg });
     return {
-      ok: res.ok && Boolean(data.success),
+      ok,
       status: res.status,
-      message: data.message,
+      errorCategory: category,
+      message: msg,
       token: data.token,
       user: data.user,
     };
   } catch {
-    return { ok: false, offlineFallback: true, message: 'Server tidak merespons.' };
+    const msg = 'Server backend tidak dapat dijangkau saat login Admin.';
+    logApiCall({ method: 'POST', endpoint, url, status: 'NETWORK_ERROR', category: 'BACKEND_UNREACHABLE', message: msg });
+    return { ok: false, offlineFallback: true, errorCategory: 'BACKEND_UNREACHABLE', message: msg };
   }
 };
 
@@ -306,8 +403,30 @@ export const registerSchoolUserApi = async (
     role: UserRole;
   }
 ): Promise<AuthApiResult> => {
+  const endpoint = '/api/auth/register';
+  const url = buildApiUrl(endpoint);
+
+  if (isDeployedOrigin() && API_BASE_URL && isLocalhostUrl(API_BASE_URL)) {
+    const configMsg =
+      'Konfigurasi deployment salah: VITE_API_URL masih mengarah ke localhost pada halaman production. Arahkan ke URL backend production.';
+    logApiCall({
+      method: 'POST',
+      endpoint,
+      url,
+      status: 'NETWORK_ERROR',
+      category: 'DEPLOYMENT_CONFIG_ERROR',
+      message: configMsg,
+    });
+    return {
+      ok: false,
+      offlineFallback: true,
+      errorCategory: 'DEPLOYMENT_CONFIG_ERROR',
+      message: configMsg,
+    };
+  }
+
   try {
-    const res = await fetch('/api/auth/register', {
+    const res = await fetch(url, {
       method: 'POST',
       credentials: 'include',
       headers: buildApiHeaders(null, true),
@@ -315,30 +434,55 @@ export const registerSchoolUserApi = async (
     });
     const data = await safeParseJson(res);
     const ok = res.ok && Boolean(data.success);
+    const category = ok ? undefined : classifyHttpError(res, data);
+
+    let message: string | undefined =
+      typeof data.message === 'string' && data.message.trim() ? data.message : undefined;
+
+    if (!ok && !message) {
+      if (res.status === 404) {
+        message =
+          category === 'DEPLOYMENT_CONFIG_ERROR'
+            ? 'Endpoint registrasi tidak ditemukan (HTTP 404). Pastikan konfigurasi rewrite Vercel (/api/index.ts) aktif dan VITE_API_URL sudah benar.'
+            : 'Endpoint registrasi tidak ditemukan di server API (HTTP 404).';
+      } else {
+        message = `Registrasi gagal diproses server (HTTP ${res.status}).`;
+      }
+    }
+
+    logApiCall({ method: 'POST', endpoint, url, status: res.status, category, message });
+
     return {
       ok,
       status: res.status,
-      message:
-        typeof data.message === 'string' && data.message.trim()
-          ? data.message
-          : !ok
-          ? `Registrasi gagal diproses server (HTTP ${res.status}).`
-          : undefined,
+      errorCategory: category,
+      message,
       token: data.token,
       user: data.user,
     };
   } catch {
+    const message =
+      'Server backend tidak dapat dijangkau saat registrasi. Periksa apakah backend aktif, CORS diizinkan, dan VITE_API_URL sudah benar.';
+    logApiCall({
+      method: 'POST',
+      endpoint,
+      url,
+      status: 'NETWORK_ERROR',
+      category: 'BACKEND_UNREACHABLE',
+      message,
+    });
     return {
       ok: false,
       offlineFallback: true,
-      message: 'Tidak dapat terhubung ke server untuk memproses registrasi. Pastikan server aktif dan coba lagi.',
+      errorCategory: 'BACKEND_UNREACHABLE',
+      message,
     };
   }
 };
 
 export const logoutApi = async (): Promise<void> => {
   try {
-    await fetch('/api/auth/logout', {
+    await fetch(buildApiUrl('/api/auth/logout'), {
       method: 'POST',
       credentials: 'include',
       headers: buildApiHeaders(null),
@@ -350,7 +494,7 @@ export const logoutApi = async (): Promise<void> => {
 
 export const verifySessionApi = async (token: string | null): Promise<AuthApiResult> => {
   try {
-    const res = await fetch('/api/auth/me', {
+    const res = await fetch(buildApiUrl('/api/auth/me'), {
       credentials: 'include',
       headers: buildApiHeaders(token),
     });
@@ -371,11 +515,11 @@ export const fetchAdminAccountsApi = async (
   token: string | null
 ): Promise<{ ok: boolean; status?: number; offlineFallback?: boolean; accounts?: UserProfile[]; message?: string }> => {
   try {
-    const res = await fetch('/api/admin/accounts', {
+    const res = await fetch(buildApiUrl('/api/admin/accounts'), {
       credentials: 'include',
       headers: buildApiHeaders(token),
     });
-    const data = await res.json();
+    const data = await safeParseJson(res);
     return {
       ok: res.ok && Boolean(data.success),
       status: res.status,
@@ -392,13 +536,13 @@ export const adminCreateAccountApi = async (
   payload: Partial<UserProfile> & { name: string; username: string; email: string; password: string; role: UserRole }
 ): Promise<AuthApiResult> => {
   try {
-    const res = await fetch('/api/admin/accounts', {
+    const res = await fetch(buildApiUrl('/api/admin/accounts'), {
       method: 'POST',
       credentials: 'include',
       headers: buildApiHeaders(token, true),
       body: JSON.stringify(payload),
     });
-    const data = await res.json();
+    const data = await safeParseJson(res);
     return {
       ok: res.ok && Boolean(data.success),
       status: res.status,
@@ -415,12 +559,12 @@ export const adminDeleteAccountApi = async (
   id: string
 ): Promise<{ ok: boolean; offlineFallback?: boolean; message?: string }> => {
   try {
-    const res = await fetch(`/api/admin/accounts/${encodeURIComponent(id)}`, {
+    const res = await fetch(buildApiUrl(`/api/admin/accounts/${encodeURIComponent(id)}`), {
       method: 'DELETE',
       credentials: 'include',
       headers: buildApiHeaders(token),
     });
-    const data = await res.json();
+    const data = await safeParseJson(res);
     return { ok: res.ok && Boolean(data.success), message: data.message };
   } catch {
     return { ok: false, offlineFallback: true };
@@ -432,13 +576,13 @@ export const adminBulkDeleteAccountsApi = async (
   ids: string[]
 ): Promise<{ ok: boolean; offlineFallback?: boolean; message?: string }> => {
   try {
-    const res = await fetch('/api/admin/accounts/bulk-delete', {
+    const res = await fetch(buildApiUrl('/api/admin/accounts/bulk-delete'), {
       method: 'POST',
       credentials: 'include',
       headers: buildApiHeaders(token, true),
       body: JSON.stringify({ ids }),
     });
-    const data = await res.json();
+    const data = await safeParseJson(res);
     return { ok: res.ok && Boolean(data.success), message: data.message };
   } catch {
     return { ok: false, offlineFallback: true };
@@ -450,13 +594,13 @@ export const updateProfileApi = async (
   payload: Partial<UserProfile>
 ): Promise<AuthApiResult> => {
   try {
-    const res = await fetch('/api/auth/profile', {
+    const res = await fetch(buildApiUrl('/api/auth/profile'), {
       method: 'PUT',
       credentials: 'include',
       headers: buildApiHeaders(token, true),
       body: JSON.stringify(payload),
     });
-    const data = await res.json();
+    const data = await safeParseJson(res);
     return {
       ok: res.ok && Boolean(data.success),
       status: res.status,
@@ -474,13 +618,13 @@ export const changePasswordApi = async (
   newPassword: string
 ): Promise<{ ok: boolean; offlineFallback?: boolean; message?: string }> => {
   try {
-    const res = await fetch('/api/auth/change-password', {
+    const res = await fetch(buildApiUrl('/api/auth/change-password'), {
       method: 'POST',
       credentials: 'include',
       headers: buildApiHeaders(token, true),
       body: JSON.stringify({ oldPassword, newPassword }),
     });
-    const data = await res.json();
+    const data = await safeParseJson(res);
     return { ok: res.ok && Boolean(data.success), message: data.message };
   } catch {
     return { ok: false, offlineFallback: true };
@@ -500,13 +644,13 @@ export const createScheduleApi = async (
   payload: Omit<ScheduleItem, 'id'>
 ): Promise<ScheduleApiResult> => {
   try {
-    const res = await fetch('/api/schedules', {
+    const res = await fetch(buildApiUrl('/api/schedules'), {
       method: 'POST',
       credentials: 'include',
       headers: buildApiHeaders(token, true),
       body: JSON.stringify(payload),
     });
-    const data = await res.json();
+    const data = await safeParseJson(res);
     return {
       ok: res.ok && Boolean(data.success),
       status: res.status,
@@ -524,13 +668,13 @@ export const updateScheduleApi = async (
   payload: Partial<ScheduleItem>
 ): Promise<ScheduleApiResult> => {
   try {
-    const res = await fetch(`/api/schedules/${encodeURIComponent(id)}`, {
+    const res = await fetch(buildApiUrl(`/api/schedules/${encodeURIComponent(id)}`), {
       method: 'PUT',
       credentials: 'include',
       headers: buildApiHeaders(token, true),
       body: JSON.stringify(payload),
     });
-    const data = await res.json();
+    const data = await safeParseJson(res);
     return {
       ok: res.ok && Boolean(data.success),
       status: res.status,
@@ -547,12 +691,12 @@ export const deleteScheduleApi = async (
   id: string
 ): Promise<{ ok: boolean; offlineFallback?: boolean; status?: number; message?: string }> => {
   try {
-    const res = await fetch(`/api/schedules/${encodeURIComponent(id)}`, {
+    const res = await fetch(buildApiUrl(`/api/schedules/${encodeURIComponent(id)}`), {
       method: 'DELETE',
       credentials: 'include',
       headers: buildApiHeaders(token),
     });
-    const data = await res.json();
+    const data = await safeParseJson(res);
     return {
       ok: res.ok && Boolean(data.success),
       status: res.status,
@@ -570,7 +714,7 @@ export const fetchTasksApi = async (
   token: string | null
 ): Promise<{ ok: boolean; status?: number; offlineFallback?: boolean; tasks?: Task[]; message?: string }> => {
   try {
-    const res = await fetch('/api/tasks', {
+    const res = await fetch(buildApiUrl('/api/tasks'), {
       credentials: 'include',
       headers: buildApiHeaders(token),
     });
@@ -600,7 +744,7 @@ export const createTaskApi = async (
   message?: string;
 }> => {
   try {
-    const res = await fetch('/api/tasks', {
+    const res = await fetch(buildApiUrl('/api/tasks'), {
       method: 'POST',
       credentials: 'include',
       headers: buildApiHeaders(token, true),
@@ -636,7 +780,7 @@ export const updateTaskApi = async (
   payload: Partial<Task>
 ): Promise<{ ok: boolean; status?: number; offlineFallback?: boolean; task?: Task; message?: string }> => {
   try {
-    const res = await fetch(`/api/tasks/${encodeURIComponent(id)}`, {
+    const res = await fetch(buildApiUrl(`/api/tasks/${encodeURIComponent(id)}`), {
       method: 'PUT',
       credentials: 'include',
       headers: buildApiHeaders(token, true),
@@ -668,12 +812,12 @@ export const toggleTaskCompleteApi = async (
   id: string
 ): Promise<{ ok: boolean; status?: number; offlineFallback?: boolean; task?: Task; message?: string }> => {
   try {
-    const res = await fetch(`/api/tasks/${encodeURIComponent(id)}/toggle-complete`, {
+    const res = await fetch(buildApiUrl(`/api/tasks/${encodeURIComponent(id)}/toggle-complete`), {
       method: 'POST',
       credentials: 'include',
       headers: buildApiHeaders(token),
     });
-    const data = await res.json();
+    const data = await safeParseJson(res);
     return {
       ok: res.ok && Boolean(data.success),
       status: res.status,
@@ -690,12 +834,12 @@ export const deleteTaskApi = async (
   id: string
 ): Promise<{ ok: boolean; status?: number; offlineFallback?: boolean; message?: string }> => {
   try {
-    const res = await fetch(`/api/tasks/${encodeURIComponent(id)}`, {
+    const res = await fetch(buildApiUrl(`/api/tasks/${encodeURIComponent(id)}`), {
       method: 'DELETE',
       credentials: 'include',
       headers: buildApiHeaders(token),
     });
-    const data = await res.json();
+    const data = await safeParseJson(res);
     return {
       ok: res.ok && Boolean(data.success),
       status: res.status,
@@ -711,13 +855,13 @@ export const bulkDeleteTasksApi = async (
   ids: string[]
 ): Promise<{ ok: boolean; status?: number; offlineFallback?: boolean; deletedIds?: string[]; message?: string }> => {
   try {
-    const res = await fetch('/api/tasks/bulk-delete', {
+    const res = await fetch(buildApiUrl('/api/tasks/bulk-delete'), {
       method: 'POST',
       credentials: 'include',
       headers: buildApiHeaders(token, true),
       body: JSON.stringify({ ids }),
     });
-    const data = await res.json();
+    const data = await safeParseJson(res);
     return {
       ok: res.ok && Boolean(data.success),
       status: res.status,
@@ -733,11 +877,11 @@ export const fetchNotificationsApi = async (
   token: string | null
 ): Promise<{ ok: boolean; status?: number; offlineFallback?: boolean; notifications?: NotificationItem[]; message?: string }> => {
   try {
-    const res = await fetch('/api/notifications', {
+    const res = await fetch(buildApiUrl('/api/notifications'), {
       credentials: 'include',
       headers: buildApiHeaders(token),
     });
-    const data = await res.json();
+    const data = await safeParseJson(res);
     return {
       ok: res.ok && Boolean(data.success),
       status: res.status,
@@ -754,12 +898,12 @@ export const markNotificationReadApi = async (
   id: string
 ): Promise<{ ok: boolean; offlineFallback?: boolean; message?: string }> => {
   try {
-    const res = await fetch(`/api/notifications/${encodeURIComponent(id)}/read`, {
+    const res = await fetch(buildApiUrl(`/api/notifications/${encodeURIComponent(id)}/read`), {
       method: 'PATCH',
       credentials: 'include',
       headers: buildApiHeaders(token),
     });
-    const data = await res.json();
+    const data = await safeParseJson(res);
     return { ok: res.ok && Boolean(data.success), message: data.message };
   } catch {
     return { ok: false, offlineFallback: true };
@@ -770,12 +914,12 @@ export const markAllNotificationsReadApi = async (
   token: string | null
 ): Promise<{ ok: boolean; offlineFallback?: boolean; message?: string }> => {
   try {
-    const res = await fetch('/api/notifications/read-all', {
+    const res = await fetch(buildApiUrl('/api/notifications/read-all'), {
       method: 'POST',
       credentials: 'include',
       headers: buildApiHeaders(token),
     });
-    const data = await res.json();
+    const data = await safeParseJson(res);
     return { ok: res.ok && Boolean(data.success), message: data.message };
   } catch {
     return { ok: false, offlineFallback: true };
@@ -786,12 +930,12 @@ export const clearNotificationsApi = async (
   token: string | null
 ): Promise<{ ok: boolean; offlineFallback?: boolean; message?: string }> => {
   try {
-    const res = await fetch('/api/notifications', {
+    const res = await fetch(buildApiUrl('/api/notifications'), {
       method: 'DELETE',
       credentials: 'include',
       headers: buildApiHeaders(token),
     });
-    const data = await res.json();
+    const data = await safeParseJson(res);
     return { ok: res.ok && Boolean(data.success), message: data.message };
   } catch {
     return { ok: false, offlineFallback: true };
@@ -802,11 +946,11 @@ export const fetchSubmissionsApi = async (
   token: string | null
 ): Promise<{ ok: boolean; status?: number; offlineFallback?: boolean; submissions?: TaskSubmission[]; message?: string }> => {
   try {
-    const res = await fetch('/api/submissions', {
+    const res = await fetch(buildApiUrl('/api/submissions'), {
       credentials: 'include',
       headers: buildApiHeaders(token),
     });
-    const data = await res.json();
+    const data = await safeParseJson(res);
     return {
       ok: res.ok && Boolean(data.success),
       status: res.status,
@@ -832,13 +976,13 @@ export const submitTaskWorkApi = async (
   message?: string;
 }> => {
   try {
-    const res = await fetch('/api/submissions', {
+    const res = await fetch(buildApiUrl('/api/submissions'), {
       method: 'POST',
       credentials: 'include',
       headers: buildApiHeaders(token, true),
       body: JSON.stringify({ taskId, file, notes }),
     });
-    const data = await res.json();
+    const data = await safeParseJson(res);
     return {
       ok: res.ok && Boolean(data.success),
       status: res.status,
@@ -864,13 +1008,13 @@ export const gradeSubmissionApi = async (
   message?: string;
 }> => {
   try {
-    const res = await fetch(`/api/submissions/${encodeURIComponent(submissionId)}/grade`, {
+    const res = await fetch(buildApiUrl(`/api/submissions/${encodeURIComponent(submissionId)}/grade`), {
       method: 'POST',
       credentials: 'include',
       headers: buildApiHeaders(token, true),
       body: JSON.stringify({ grade, feedback }),
     });
-    const data = await res.json();
+    const data = await safeParseJson(res);
     return {
       ok: res.ok && Boolean(data.success),
       status: res.status,
@@ -887,12 +1031,12 @@ export const deleteSubmissionApi = async (
   submissionId: string
 ): Promise<{ ok: boolean; status?: number; offlineFallback?: boolean; message?: string }> => {
   try {
-    const res = await fetch(`/api/submissions/${encodeURIComponent(submissionId)}`, {
+    const res = await fetch(buildApiUrl(`/api/submissions/${encodeURIComponent(submissionId)}`), {
       method: 'DELETE',
       credentials: 'include',
       headers: buildApiHeaders(token),
     });
-    const data = await res.json();
+    const data = await safeParseJson(res);
     return {
       ok: res.ok && Boolean(data.success),
       status: res.status,
@@ -923,12 +1067,12 @@ export const requestPasswordResetApi = async (email: string): Promise<ForgotPass
   }
 
   try {
-    const res = await fetch('/api/auth/forgot-password', {
+    const res = await fetch(buildApiUrl('/api/auth/forgot-password'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ email }),
     });
-    return await res.json();
+    return await safeParseJson(res) as ForgotPasswordResponse;
   } catch {
     const dummyToken = 'tok_' + Math.random().toString(36).substring(2) + Date.now().toString(36);
     return {
@@ -947,12 +1091,12 @@ export const verifyResetTokenApi = async (
   token: string
 ): Promise<{ valid: boolean; email?: string; message?: string }> => {
   try {
-    const res = await fetch('/api/auth/verify-reset-token', {
+    const res = await fetch(buildApiUrl('/api/auth/verify-reset-token'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ token }),
     });
-    return await res.json();
+    return await safeParseJson(res) as { valid: boolean; email?: string; message?: string };
   } catch {
     return { valid: true };
   }
@@ -963,12 +1107,12 @@ export const submitNewPasswordApi = async (
   newPassword: string
 ): Promise<{ success: boolean; email?: string; message: string }> => {
   try {
-    const res = await fetch('/api/auth/reset-password', {
+    const res = await fetch(buildApiUrl('/api/auth/reset-password'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ token, newPassword }),
     });
-    return await res.json();
+    return await safeParseJson(res) as { success: boolean; email?: string; message: string };
   } catch {
     return { success: true, message: 'Kata sandi berhasil diperbarui.' };
   }

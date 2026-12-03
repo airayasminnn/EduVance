@@ -1,5 +1,4 @@
 import express, { NextFunction, Request, Response } from 'express';
-import { createServer as createViteServer } from 'vite';
 import dotenv from 'dotenv';
 import path from 'path';
 import fs from 'fs';
@@ -7,11 +6,28 @@ import { fileURLToPath } from 'url';
 import crypto from 'crypto';
 import http from 'http';
 import { WebSocketServer, WebSocket } from 'ws';
+import bcrypt from 'bcryptjs';
 
 dotenv.config();
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
+const getRuntimeDirname = (): string => {
+  try {
+    if (typeof import.meta !== 'undefined' && import.meta.url) {
+      return path.dirname(fileURLToPath(import.meta.url));
+    }
+  } catch {
+    // fallback when compiled to CommonJS in serverless environments
+  }
+  return process.cwd();
+};
+
+const __dirname = getRuntimeDirname();
+
+const IS_SERVERLESS = Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME);
+const DATA_DIR = IS_SERVERLESS
+  ? path.join('/tmp', 'schoolhub-data')
+  : path.resolve(__dirname, '.data');
+const DB_FILE = path.resolve(DATA_DIR, 'schoolhub-db.json');
 
 // Robust port detection: CLI flag > APP_PORT > standard fallback 3000 (never 8080 which is reserved for nginx)
 const portArgIndex = process.argv.indexOf('--port');
@@ -19,13 +35,68 @@ const cliPort = portArgIndex !== -1 && process.argv[portArgIndex + 1] ? Number(p
 const PORT = cliPort || (process.env.APP_PORT ? Number(process.env.APP_PORT) : (process.env.PORT && process.env.PORT !== '8080' ? Number(process.env.PORT) : 3000));
 
 const app = express();
+
+const isOriginAllowedServer = (origin: string): boolean => {
+  if (!origin) return false;
+  const customOrigins = (process.env.CORS_ALLOWED_ORIGINS || '').trim();
+  if (customOrigins) {
+    return customOrigins.split(',').some((item) => {
+      const trimmed = item.trim().replace(/\/+$/, '');
+      return trimmed !== '*' && trimmed.toLowerCase() === origin.replace(/\/+$/, '').toLowerCase();
+    });
+  }
+  const lower = origin.toLowerCase();
+  return (
+    lower.startsWith('http://localhost') ||
+    lower.startsWith('http://127.0.0.1') ||
+    lower.endsWith('.vercel.app') ||
+    lower.endsWith('.run.app')
+  );
+};
+
+app.use((req: Request, res: Response, next: NextFunction) => {
+  // Normalize trailing slash on /api/... without 301 redirect (prevents POST -> GET downgrade)
+  if (req.url && req.url.length > 1) {
+    const qIdx = req.url.indexOf('?');
+    const pathPart = qIdx >= 0 ? req.url.slice(0, qIdx) : req.url;
+    const queryPart = qIdx >= 0 ? req.url.slice(qIdx) : '';
+    if (pathPart.startsWith('/api/') && pathPart.endsWith('/')) {
+      req.url = `${pathPart.replace(/\/+$/, '')}${queryPart}`;
+    }
+  }
+
+  const origin = req.headers.origin;
+  if (origin && isOriginAllowedServer(origin)) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Credentials', 'true');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With');
+  }
+  if (req.method === 'OPTIONS') {
+    res.status(204).end();
+    return;
+  }
+  next();
+});
+
+app.use((req, _res, next) => {
+  if (req.body !== undefined && typeof req.body === 'object' && !(req as { _body?: boolean })._body) {
+    (req as { _body?: boolean })._body = true;
+  }
+  next();
+});
 app.use(express.json({ limit: '15mb' }));
 
 const SCHOOL_NAME = (process.env.SCHOOL_NAME || 'SMKN 46 Jakarta').trim().replace(/SMK Negeri 46 Jakarta/gi, 'SMKN 46 Jakarta');
 const SCHOOL_DOMAIN = (process.env.SCHOOL_DOMAIN || 'smkn46jkt.sch.id').trim().toLowerCase().replace(/^@+/, '') || 'smkn46jkt.sch.id';
-const SESSION_SECRET_FILE = path.resolve(__dirname, '.data', '.session_secret');
+const SESSION_SECRET_FILE = path.resolve(DATA_DIR, '.session_secret');
+const ENV_SESSION_SECRET = (process.env.SESSION_SECRET || process.env.JWT_SECRET || '').trim();
 const loadOrCreateSessionSecret = (): string => {
-  if (process.env.SESSION_SECRET) return process.env.SESSION_SECRET;
+  if (ENV_SESSION_SECRET) return ENV_SESSION_SECRET;
+  if (IS_SERVERLESS) {
+    return crypto.randomBytes(32).toString('hex');
+  }
   try {
     const dir = path.dirname(SESSION_SECRET_FILE);
     if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
@@ -40,7 +111,7 @@ const loadOrCreateSessionSecret = (): string => {
     return crypto.randomBytes(32).toString('hex');
   }
 };
-const SESSION_SECRET = loadOrCreateSessionSecret();
+let SESSION_SECRET = loadOrCreateSessionSecret();
 
 const ALLOWED_WEEKDAYS = ['Senin', 'Selasa', 'Rabu', 'Kamis', 'Jumat'] as const;
 type Weekday = (typeof ALLOWED_WEEKDAYS)[number];
@@ -171,9 +242,6 @@ interface DatabaseSchema {
 const SEED_ADMIN_SCRYPT_HASH =
   'scrypt$schoolhub_adm_seed_salt_46jkt$8f8dfa6a02c6949fda6012e3c9b1a9c369ad2da53c14a7ea7fb804ca427781d8bb12f979ca721f0bac1ad160113724e53fb159d5d84625f563cba7428aa4e014';
 
-const DATA_DIR = path.resolve(__dirname, '.data');
-const DB_FILE = path.resolve(DATA_DIR, 'schoolhub-db.json');
-
 const CURRENT_LEGACY_SALT = 'smkn46jkt_schoolhub_2026_sec_salt!';
 const PREV_LEGACY_SALT_B64 = 'c21rbjFqa3Rfc2Nob29saHViXzIwMjZfc2VjX3NhbHQh';
 
@@ -193,13 +261,19 @@ const computeLegacyHash = (plainPassword: string, salt: string): string => {
 };
 
 const hashPasswordScrypt = (plainPassword: string): string => {
-  const salt = crypto.randomBytes(16).toString('hex');
-  const derived = crypto.scryptSync(plainPassword, salt, 64).toString('hex');
-  return `scrypt$${salt}$${derived}`;
+  return bcrypt.hashSync(plainPassword, 10);
 };
 
 const verifyStoredPassword = (plainPassword: string, storedHash?: string): boolean => {
   if (!storedHash || !plainPassword) return false;
+
+  if (storedHash.startsWith('$2a$') || storedHash.startsWith('$2b$') || storedHash.startsWith('$2y$')) {
+    try {
+      return bcrypt.compareSync(plainPassword, storedHash);
+    } catch {
+      return false;
+    }
+  }
 
   if (storedHash.startsWith('scrypt$')) {
     const parts = storedHash.split('$');
@@ -421,12 +495,177 @@ const ensureDbInitialized = (): DatabaseSchema => {
 
 let dbState: DatabaseSchema = ensureDbInitialized();
 
-const persistDb = () => {
-  if (!fs.existsSync(DATA_DIR)) {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
+const SUPABASE_URL = (process.env.SUPABASE_URL || '').trim().replace(/\/+$/, '');
+const SUPABASE_SERVICE_KEY = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+const IS_SUPABASE_CONFIGURED = Boolean(SUPABASE_URL && SUPABASE_SERVICE_KEY);
+let supabaseTableAvailable = IS_SUPABASE_CONFIGURED;
+let supabaseLastError: string | null = null;
+let supabaseSecretSynced = false;
+let lastRemoteSyncAt = 0;
+
+const persistLocalDiskDb = () => {
+  try {
+    if (!fs.existsSync(DATA_DIR)) {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+    }
+    fs.writeFileSync(DB_FILE, JSON.stringify(dbState, null, 2), 'utf8');
+  } catch (err) {
+    console.warn('[persistLocalDiskDb] Unable to write local DB file:', err);
   }
-  fs.writeFileSync(DB_FILE, JSON.stringify(dbState, null, 2), 'utf8');
 };
+
+const syncSupabaseRuntimeSecret = async (): Promise<void> => {
+  if (!supabaseTableAvailable || ENV_SESSION_SECRET || supabaseSecretSynced) return;
+  try {
+    const readRes = await fetch(`${SUPABASE_URL}/rest/v1/schoolhub_state?id=eq.runtime_config&select=data`, {
+      headers: {
+        apikey: SUPABASE_SERVICE_KEY,
+        Authorization: `Bearer ${SUPABASE_SERVICE_KEY}`,
+      },
+    });
+    if (readRes.status === 404) {
+      supabaseTableAvailable = false;
+      return;
+    }
+    if (!readRes.ok) return;
+    const rows = (await readRes.json()) as Array<{ data?: { sessionSecret?: string } }>;
+    const remoteSecret = rows?.[0]?.data?.sessionSecret;
+    if (typeof remoteSecret === 'string' && remoteSecret.length >= 32) {
+      SESSION_SECRET = remoteSecret;
+      supabaseSecretSynced = true;
+      return;
+    }
+    const generated = SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+    await fetch(`${SUPABASE_URL}/rest/v1/schoolhub_state?on_conflict=id`, {
+      method: 'POST',
+      headers: {
+        apikey: SUPABASE_SERVICE_KEY,
+        Authorization: `Bearer ${SUPABASE_SERVICE_KEY}`,
+        'Content-Type': 'application/json',
+        Prefer: 'resolution=ignore-duplicates',
+      },
+      body: JSON.stringify({
+        id: 'runtime_config',
+        data: { sessionSecret: generated },
+        updated_at: new Date().toISOString(),
+      }),
+    });
+    const rereadRes = await fetch(`${SUPABASE_URL}/rest/v1/schoolhub_state?id=eq.runtime_config&select=data`, {
+      headers: {
+        apikey: SUPABASE_SERVICE_KEY,
+        Authorization: `Bearer ${SUPABASE_SERVICE_KEY}`,
+      },
+    });
+    if (rereadRes.ok) {
+      const rereadRows = (await rereadRes.json()) as Array<{ data?: { sessionSecret?: string } }>;
+      const finalSecret = rereadRows?.[0]?.data?.sessionSecret;
+      if (typeof finalSecret === 'string' && finalSecret.length >= 32) {
+        SESSION_SECRET = finalSecret;
+      }
+    }
+    supabaseSecretSynced = true;
+  } catch (err) {
+    console.warn('[Supabase] Runtime secret sync warning:', err);
+  }
+};
+
+const syncDbToSupabase = async (): Promise<void> => {
+  if (!supabaseTableAvailable) return;
+  try {
+    const res = await fetch(`${SUPABASE_URL}/rest/v1/schoolhub_state?on_conflict=id`, {
+      method: 'POST',
+      headers: {
+        apikey: SUPABASE_SERVICE_KEY,
+        Authorization: `Bearer ${SUPABASE_SERVICE_KEY}`,
+        'Content-Type': 'application/json',
+        Prefer: 'resolution=merge-duplicates',
+      },
+      body: JSON.stringify({
+        id: 'main',
+        data: dbState,
+        updated_at: new Date().toISOString(),
+      }),
+    });
+    if (res.status === 404) {
+      supabaseTableAvailable = false;
+      supabaseLastError = 'Tabel schoolhub_state belum ditemukan di Supabase.';
+      console.warn('[Supabase] Table schoolhub_state not found; using local/tmp storage.');
+    } else if (!res.ok) {
+      supabaseLastError = `Supabase HTTP ${res.status}`;
+      console.warn('[Supabase] Failed to sync state:', res.status);
+    } else {
+      supabaseLastError = null;
+    }
+  } catch (err) {
+    supabaseLastError = err instanceof Error ? err.message : String(err);
+    console.warn('[Supabase] Sync error:', err);
+  }
+};
+
+const ensureRemoteDbLoaded = async (force = false): Promise<void> => {
+  if (!supabaseTableAvailable) return;
+  const ttlMs = IS_SERVERLESS ? 400 : 2000;
+  if (!force && Date.now() - lastRemoteSyncAt < ttlMs) return;
+
+  try {
+    await syncSupabaseRuntimeSecret();
+    const res = await fetch(`${SUPABASE_URL}/rest/v1/schoolhub_state?id=eq.main&select=data`, {
+      headers: {
+        apikey: SUPABASE_SERVICE_KEY,
+        Authorization: `Bearer ${SUPABASE_SERVICE_KEY}`,
+      },
+    });
+    if (res.status === 404) {
+      supabaseTableAvailable = false;
+      supabaseLastError = 'Tabel schoolhub_state belum ditemukan di Supabase.';
+      return;
+    }
+    if (!res.ok) {
+      supabaseLastError = `Supabase HTTP ${res.status}`;
+      return;
+    }
+    const rows = (await res.json()) as Array<{ data?: Partial<DatabaseSchema> }>;
+    lastRemoteSyncAt = Date.now();
+    supabaseLastError = null;
+    if (Array.isArray(rows) && rows.length > 0 && rows[0]?.data) {
+      const remote = rows[0].data;
+      const users = Array.isArray(remote.users) ? remote.users : [defaultSeedAdmin];
+      if (!users.some((u) => u.id === 'usr_admin_001' || u.role === 'admin')) {
+        users.unshift(defaultSeedAdmin);
+      }
+      dbState = {
+        users,
+        schedules: Array.isArray(remote.schedules) ? remote.schedules : defaultSeedSchedules,
+        tasks: Array.isArray(remote.tasks) ? remote.tasks : [],
+        notifications: Array.isArray(remote.notifications) ? remote.notifications : [],
+        submissions: Array.isArray(remote.submissions) ? remote.submissions : [],
+      };
+      persistLocalDiskDb();
+    } else if (Array.isArray(rows) && rows.length === 0) {
+      await syncDbToSupabase();
+    }
+  } catch (err) {
+    supabaseLastError = err instanceof Error ? err.message : String(err);
+    console.warn('[Supabase] Load error:', err);
+  }
+};
+
+const persistDbAsync = async (): Promise<void> => {
+  persistLocalDiskDb();
+  await syncDbToSupabase();
+  lastRemoteSyncAt = Date.now();
+};
+
+const getStorageMode = (): 'supabase' | 'local-disk' | 'ephemeral-tmp' => {
+  if (supabaseTableAvailable) return 'supabase';
+  return IS_SERVERLESS ? 'ephemeral-tmp' : 'local-disk';
+};
+
+app.use('/api', async (req: Request, _res: Response, next: NextFunction) => {
+  const isMutation = req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS';
+  await ensureRemoteDbLoaded(isMutation);
+  next();
+});
 
 const sanitizeUser = (user: StoredUser) => {
   const { passwordHash: _removed, ...safeUser } = user;
@@ -744,20 +983,59 @@ const formatDeadlineIndonesian = (deadlineStr: string): string => {
   return `${day} ${month} ${year}, ${hh}:${mm}`;
 };
 
-// Health check endpoint
-app.get('/health', (_req, res) => {
-  res.status(200).json({
+// Health check endpoints (/health & /api/health)
+const buildHealthPayload = async () => {
+  let supabaseConnected = false;
+  if (IS_SUPABASE_CONFIGURED) {
+    try {
+      const res = await fetch(`${SUPABASE_URL}/rest/v1/schoolhub_state?id=eq.main&select=id`, {
+        headers: {
+          apikey: SUPABASE_SERVICE_KEY,
+          Authorization: `Bearer ${SUPABASE_SERVICE_KEY}`,
+        },
+      });
+      if (res.status === 404) {
+        supabaseTableAvailable = false;
+        supabaseConnected = false;
+        supabaseLastError = 'Tabel schoolhub_state belum ditemukan di Supabase.';
+      } else if (res.ok) {
+        supabaseTableAvailable = true;
+        supabaseConnected = true;
+        supabaseLastError = null;
+      } else {
+        supabaseLastError = `Supabase HTTP ${res.status}`;
+      }
+    } catch (err) {
+      supabaseLastError = err instanceof Error ? err.message : String(err);
+    }
+  }
+  return {
     status: 'ok',
-    service: 'schoolhub-server',
+    service: 'schoolhub-vercel-express-api',
+    runtime: IS_SERVERLESS ? 'vercel-serverless' : 'node-express',
+    storageMode: getStorageMode(),
+    supabaseConfigured: IS_SUPABASE_CONFIGURED,
+    supabaseConnected,
+    dbError: supabaseLastError || undefined,
     school: SCHOOL_NAME,
     emailDomain: `@${SCHOOL_DOMAIN}`,
     allowedScheduleDays: ALLOWED_WEEKDAYS,
     port: PORT,
-  });
+  };
+};
+
+app.get('/health', async (_req, res) => {
+  const payload = await buildHealthPayload();
+  res.status(payload.status === 'ok' ? 200 : 503).json(payload);
+});
+
+app.get('/api/health', async (_req, res) => {
+  const payload = await buildHealthPayload();
+  res.status(payload.status === 'ok' ? 200 : 503).json(payload);
 });
 
 // Non-destructive client-server sync on startup (preserves existing accounts, passwords & legacy weekend schedules)
-app.post('/api/sync/bootstrap', (req: Request, res: Response): void => {
+app.post('/api/sync/bootstrap', async (req: Request, res: Response): Promise<void> => {
   try {
     const { accounts = [], schedules = [] } = req.body || {};
     let changed = false;
@@ -856,7 +1134,7 @@ app.post('/api/sync/bootstrap', (req: Request, res: Response): void => {
     }
 
     if (changed) {
-      persistDb();
+      await persistDbAsync();
     }
 
     res.json({
@@ -890,7 +1168,7 @@ app.post('/api/auth/validate-email', (req: Request, res: Response): void => {
 });
 
 // API Endpoint: Dedicated Admin Login (Username Admin + Password ONLY)
-app.post('/api/auth/admin/login', (req: Request, res: Response): void => {
+app.post('/api/auth/admin/login', async (req: Request, res: Response): Promise<void> => {
   const { username, password } = req.body || {};
   if (!username || typeof username !== 'string' || !password || typeof password !== 'string') {
     res.status(400).json({
@@ -934,10 +1212,10 @@ app.post('/api/auth/admin/login', (req: Request, res: Response): void => {
     return;
   }
 
-  // Upgrade legacy hash to scrypt silently if needed without altering user's password
-  if (!user.passwordHash.startsWith('scrypt$')) {
+  // Upgrade legacy hash without altering user's password
+  if (!user.passwordHash.startsWith('$2a$') && !user.passwordHash.startsWith('$2b$') && !user.passwordHash.startsWith('scrypt$')) {
     user.passwordHash = hashPasswordScrypt(password);
-    persistDb();
+    await persistDbAsync();
   }
 
   const token = signAuthToken(user);
@@ -951,7 +1229,7 @@ app.post('/api/auth/admin/login', (req: Request, res: Response): void => {
 });
 
 // API Endpoint: Guru & Siswa Login (Admin accounts rejected here to enforce strict separation)
-app.post('/api/auth/login', (req: Request, res: Response): void => {
+app.post('/api/auth/login', async (req: Request, res: Response): Promise<void> => {
   const { identifier, password } = req.body || {};
   if (!identifier || typeof identifier !== 'string' || !password || typeof password !== 'string') {
     res.status(400).json({
@@ -983,9 +1261,9 @@ app.post('/api/auth/login', (req: Request, res: Response): void => {
     return;
   }
 
-  if (!user.passwordHash.startsWith('scrypt$')) {
+  if (!user.passwordHash.startsWith('$2a$') && !user.passwordHash.startsWith('$2b$') && !user.passwordHash.startsWith('scrypt$')) {
     user.passwordHash = hashPasswordScrypt(password);
-    persistDb();
+    await persistDbAsync();
   }
 
   const token = signAuthToken(user);
@@ -999,7 +1277,7 @@ app.post('/api/auth/login', (req: Request, res: Response): void => {
 });
 
 // API Endpoint: Public Registration (Guru & Siswa ONLY — Admin registration strictly forbidden)
-app.post('/api/auth/register', (req: Request, res: Response): void => {
+app.post('/api/auth/register', async (req: Request, res: Response): Promise<void> => {
   try {
     const {
       name,
@@ -1125,7 +1403,7 @@ app.post('/api/auth/register', (req: Request, res: Response): void => {
     };
 
     dbState.users.push(newUser);
-    persistDb();
+    await persistDbAsync();
 
     const token = signAuthToken(newUser);
     setSessionCookie(res, req, token);
@@ -1145,7 +1423,7 @@ app.post('/api/auth/register', (req: Request, res: Response): void => {
 });
 
 // API Endpoint: Authenticated Profile Update (Prevents role escalation & Admin username hijacking)
-app.put('/api/auth/profile', requireAuth, (req: AuthenticatedRequest, res: Response): void => {
+app.put('/api/auth/profile', requireAuth, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
   const user = req.authUser!;
   const body = req.body || {};
 
@@ -1210,7 +1488,7 @@ app.put('/api/auth/profile', requireAuth, (req: AuthenticatedRequest, res: Respo
     if (typeof body.subjectTaught === 'string') user.subjectTaught = body.subjectTaught.trim();
   }
 
-  persistDb();
+  await persistDbAsync();
   res.json({
     success: true,
     user: sanitizeUser(user),
@@ -1219,7 +1497,7 @@ app.put('/api/auth/profile', requireAuth, (req: AuthenticatedRequest, res: Respo
 });
 
 // API Endpoint: Authenticated Change Password
-app.post('/api/auth/change-password', requireAuth, (req: AuthenticatedRequest, res: Response): void => {
+app.post('/api/auth/change-password', requireAuth, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
   const user = req.authUser!;
   const { newPassword } = req.body || {};
 
@@ -1229,7 +1507,7 @@ app.post('/api/auth/change-password', requireAuth, (req: AuthenticatedRequest, r
   }
 
   user.passwordHash = hashPasswordScrypt(newPassword);
-  persistDb();
+  await persistDbAsync();
   res.json({ success: true, message: 'Kata sandi berhasil diperbarui dengan aman!' });
 });
 
@@ -1258,7 +1536,7 @@ app.get('/api/admin/accounts', requireAdminAuth, (_req: AuthenticatedRequest, re
   });
 });
 
-app.post('/api/admin/accounts', requireAdminAuth, (req: AuthenticatedRequest, res: Response): void => {
+app.post('/api/admin/accounts', requireAdminAuth, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
   const { name, username, email, password, role, grade, major, subjectTaught, accessLevel } = req.body || {};
 
   if (role !== 'admin' && role !== 'guru' && role !== 'siswa') {
@@ -1347,7 +1625,7 @@ app.post('/api/admin/accounts', requireAdminAuth, (req: AuthenticatedRequest, re
   };
 
   dbState.users.push(newUser);
-  persistDb();
+  await persistDbAsync();
 
   res.status(201).json({
     success: true,
@@ -1356,7 +1634,7 @@ app.post('/api/admin/accounts', requireAdminAuth, (req: AuthenticatedRequest, re
   });
 });
 
-app.delete('/api/admin/accounts/:id', requireAdminAuth, (req: AuthenticatedRequest, res: Response): void => {
+app.delete('/api/admin/accounts/:id', requireAdminAuth, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
   const targetId = req.params.id;
   if (targetId === req.authUser!.id || targetId === 'usr_admin_001' || targetId === 'adm_schoolhub_01') {
     res.status(403).json({
@@ -1373,11 +1651,11 @@ app.delete('/api/admin/accounts/:id', requireAdminAuth, (req: AuthenticatedReque
   }
 
   dbState.users.splice(idx, 1);
-  persistDb();
+  await persistDbAsync();
   res.json({ success: true, message: 'Akun pengguna berhasil dihapus.' });
 });
 
-app.post('/api/admin/accounts/bulk-delete', requireAdminAuth, (req: AuthenticatedRequest, res: Response): void => {
+app.post('/api/admin/accounts/bulk-delete', requireAdminAuth, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
   const { ids } = req.body || {};
   if (!Array.isArray(ids) || ids.length === 0) {
     res.status(400).json({ success: false, message: 'Daftar ID akun wajib diisi.' });
@@ -1388,7 +1666,7 @@ app.post('/api/admin/accounts/bulk-delete', requireAdminAuth, (req: Authenticate
   const beforeCount = dbState.users.length;
   dbState.users = dbState.users.filter((u) => !deleteSet.has(u.id));
   const deletedCount = beforeCount - dbState.users.length;
-  if (deletedCount > 0) persistDb();
+  if (deletedCount > 0) await persistDbAsync();
   res.json({ success: true, deletedCount, message: `Berhasil menghapus ${deletedCount} akun.` });
 });
 
@@ -1408,7 +1686,7 @@ app.get('/api/schedules', requireAuth, (req: AuthenticatedRequest, res: Response
   res.json({ success: true, schedules: dbState.schedules });
 });
 
-app.post('/api/schedules', requireAuth, (req: AuthenticatedRequest, res: Response): void => {
+app.post('/api/schedules', requireAuth, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
   const user = req.authUser!;
   if (user.role === 'siswa') {
     res.status(403).json({
@@ -1484,7 +1762,7 @@ app.post('/api/schedules', requireAuth, (req: AuthenticatedRequest, res: Respons
   };
 
   dbState.schedules.push(newSchedule);
-  persistDb();
+  await persistDbAsync();
 
   res.status(201).json({
     success: true,
@@ -1493,7 +1771,7 @@ app.post('/api/schedules', requireAuth, (req: AuthenticatedRequest, res: Respons
   });
 });
 
-app.put('/api/schedules/:id', requireAuth, (req: AuthenticatedRequest, res: Response): void => {
+app.put('/api/schedules/:id', requireAuth, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
   const user = req.authUser!;
   if (user.role === 'siswa') {
     res.status(403).json({
@@ -1545,7 +1823,7 @@ app.put('/api/schedules/:id', requireAuth, (req: AuthenticatedRequest, res: Resp
   if (typeof grade === 'string' && grade.trim()) schedule.grade = grade.trim();
   if (notes !== undefined) schedule.notes = typeof notes === 'string' && notes.trim() ? notes.trim() : undefined;
 
-  persistDb();
+  await persistDbAsync();
 
   res.json({
     success: true,
@@ -1554,7 +1832,7 @@ app.put('/api/schedules/:id', requireAuth, (req: AuthenticatedRequest, res: Resp
   });
 });
 
-app.delete('/api/schedules/:id', requireAuth, (req: AuthenticatedRequest, res: Response): void => {
+app.delete('/api/schedules/:id', requireAuth, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
   const user = req.authUser!;
   if (user.role === 'siswa') {
     res.status(403).json({
@@ -1580,7 +1858,7 @@ app.delete('/api/schedules/:id', requireAuth, (req: AuthenticatedRequest, res: R
   }
 
   dbState.schedules.splice(idx, 1);
-  persistDb();
+  await persistDbAsync();
 
   res.json({
     success: true,
@@ -1608,7 +1886,7 @@ app.get('/api/tasks', requireAuth, (req: AuthenticatedRequest, res: Response): v
   }
 });
 
-app.post('/api/tasks', requireAuth, (req: AuthenticatedRequest, res: Response): void => {
+app.post('/api/tasks', requireAuth, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
   try {
     const user = req.authUser!;
     if (user.role === 'siswa') {
@@ -1696,7 +1974,6 @@ app.post('/api/tasks', requireAuth, (req: AuthenticatedRequest, res: Response): 
 
     // Step 1: Save & persist task FIRST before generating any notifications
     dbState.tasks.unshift(newTask);
-    persistDb();
 
     // Step 2: Generate persistent notifications for targeted Siswa accounts without duplicates
     const studentUsers = dbState.users.filter(
@@ -1730,9 +2007,7 @@ app.post('/api/tasks', requireAuth, (req: AuthenticatedRequest, res: Response): 
       createdNotifications.push(notif);
     }
 
-    if (createdNotifications.length > 0) {
-      persistDb();
-    }
+    await persistDbAsync();
 
     // Step 3: Push real-time WebSocket updates to connected targeted clients
     broadcastTaskEvent({ type: 'task:created', task: newTask }, newTask.targetGrade);
@@ -1755,7 +2030,7 @@ app.post('/api/tasks', requireAuth, (req: AuthenticatedRequest, res: Response): 
   }
 });
 
-app.put('/api/tasks/:id', requireAuth, (req: AuthenticatedRequest, res: Response): void => {
+app.put('/api/tasks/:id', requireAuth, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
   try {
     const user = req.authUser!;
     if (user.role === 'siswa') {
@@ -1829,7 +2104,7 @@ app.put('/api/tasks/:id', requireAuth, (req: AuthenticatedRequest, res: Response
       }
     }
 
-    persistDb();
+    await persistDbAsync();
     broadcastTaskEvent({ type: 'task:updated', task }, task.targetGrade);
 
     res.json({
@@ -1846,7 +2121,7 @@ app.put('/api/tasks/:id', requireAuth, (req: AuthenticatedRequest, res: Response
   }
 });
 
-app.post('/api/tasks/:id/toggle-complete', requireAuth, (req: AuthenticatedRequest, res: Response): void => {
+app.post('/api/tasks/:id/toggle-complete', requireAuth, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
   const user = req.authUser!;
   const task = dbState.tasks.find((t) => t.id === req.params.id);
   if (!task) {
@@ -1876,13 +2151,13 @@ app.post('/api/tasks/:id/toggle-complete', requireAuth, (req: AuthenticatedReque
   }
 
   task.updatedAt = new Date().toISOString();
-  persistDb();
+  await persistDbAsync();
   broadcastTaskEvent({ type: 'task:updated', task });
 
   res.json({ success: true, task });
 });
 
-app.delete('/api/tasks/:id', requireAuth, (req: AuthenticatedRequest, res: Response): void => {
+app.delete('/api/tasks/:id', requireAuth, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
   const user = req.authUser!;
   if (user.role === 'siswa') {
     res.status(403).json({
@@ -1910,7 +2185,7 @@ app.delete('/api/tasks/:id', requireAuth, (req: AuthenticatedRequest, res: Respo
   dbState.tasks.splice(idx, 1);
   dbState.notifications = dbState.notifications.filter((n) => n.relatedId !== target.id);
   dbState.submissions = dbState.submissions.filter((s) => s.taskId !== target.id);
-  persistDb();
+  await persistDbAsync();
 
   broadcastTaskEvent({ type: 'task:deleted', taskId: target.id });
 
@@ -1921,7 +2196,7 @@ app.delete('/api/tasks/:id', requireAuth, (req: AuthenticatedRequest, res: Respo
   });
 });
 
-app.post('/api/tasks/bulk-delete', requireAuth, (req: AuthenticatedRequest, res: Response): void => {
+app.post('/api/tasks/bulk-delete', requireAuth, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
   const user = req.authUser!;
   if (user.role === 'siswa') {
     res.status(403).json({
@@ -1954,7 +2229,7 @@ app.post('/api/tasks/bulk-delete', requireAuth, (req: AuthenticatedRequest, res:
   dbState.tasks = dbState.tasks.filter((t) => !deleteSet.has(t.id));
   dbState.notifications = dbState.notifications.filter((n) => !n.relatedId || !deleteSet.has(n.relatedId));
   dbState.submissions = dbState.submissions.filter((s) => !deleteSet.has(s.taskId));
-  persistDb();
+  await persistDbAsync();
 
   broadcastTaskEvent({ type: 'tasks:bulk_deleted', taskIds: authorizedIds });
 
@@ -1980,7 +2255,7 @@ app.get('/api/notifications', requireAuth, (req: AuthenticatedRequest, res: Resp
   });
 });
 
-app.patch('/api/notifications/:id/read', requireAuth, (req: AuthenticatedRequest, res: Response): void => {
+app.patch('/api/notifications/:id/read', requireAuth, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
   const user = req.authUser!;
   const notif = dbState.notifications.find((n) => n.id === req.params.id);
   if (!notif) {
@@ -1994,13 +2269,13 @@ app.patch('/api/notifications/:id/read', requireAuth, (req: AuthenticatedRequest
 
   if (!notif.isRead) {
     notif.isRead = true;
-    persistDb();
+    await persistDbAsync();
   }
 
   res.json({ success: true, notification: notif });
 });
 
-app.post('/api/notifications/read-all', requireAuth, (req: AuthenticatedRequest, res: Response): void => {
+app.post('/api/notifications/read-all', requireAuth, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
   const user = req.authUser!;
   let changed = false;
   for (const notif of dbState.notifications) {
@@ -2009,15 +2284,15 @@ app.post('/api/notifications/read-all', requireAuth, (req: AuthenticatedRequest,
       changed = true;
     }
   }
-  if (changed) persistDb();
+  if (changed) await persistDbAsync();
   res.json({ success: true, message: 'Semua notifikasi ditandai sudah dibaca.' });
 });
 
-app.delete('/api/notifications', requireAuth, (req: AuthenticatedRequest, res: Response): void => {
+app.delete('/api/notifications', requireAuth, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
   const user = req.authUser!;
   const before = dbState.notifications.length;
   dbState.notifications = dbState.notifications.filter((n) => n.recipientId !== user.id);
-  if (dbState.notifications.length !== before) persistDb();
+  if (dbState.notifications.length !== before) await persistDbAsync();
   res.json({ success: true, message: 'Riwayat notifikasi berhasil dibersihkan.' });
 });
 
@@ -2037,7 +2312,7 @@ app.get('/api/submissions', requireAuth, (req: AuthenticatedRequest, res: Respon
   res.json({ success: true, submissions: sorted });
 });
 
-app.post('/api/submissions', requireAuth, (req: AuthenticatedRequest, res: Response): void => {
+app.post('/api/submissions', requireAuth, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
   const user = req.authUser!;
   if (user.role !== 'siswa') {
     res.status(403).json({
@@ -2107,7 +2382,7 @@ app.post('/api/submissions', requireAuth, (req: AuthenticatedRequest, res: Respo
   task.completedByStudentIds = Array.from(completedSet);
   task.updatedAt = nowIso;
 
-  persistDb();
+  await persistDbAsync();
   broadcastSubmissionEvent('submission:saved', { submission, task }, user.id);
   broadcastTaskEvent({ type: 'task:updated', task });
 
@@ -2119,7 +2394,7 @@ app.post('/api/submissions', requireAuth, (req: AuthenticatedRequest, res: Respo
   });
 });
 
-app.post('/api/submissions/:id/grade', requireAuth, (req: AuthenticatedRequest, res: Response): void => {
+app.post('/api/submissions/:id/grade', requireAuth, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
   const user = req.authUser!;
   if (user.role === 'siswa') {
     res.status(403).json({ success: false, message: 'Akses ditolak: Siswa tidak dapat memberi nilai.' });
@@ -2170,7 +2445,7 @@ app.post('/api/submissions/:id/grade', requireAuth, (req: AuthenticatedRequest, 
   };
   dbState.notifications.unshift(gradeNotif);
 
-  persistDb();
+  await persistDbAsync();
   broadcastSubmissionEvent('submission:graded', { submission }, submission.studentId);
   sendNotificationToUser(submission.studentId, gradeNotif);
 
@@ -2181,7 +2456,7 @@ app.post('/api/submissions/:id/grade', requireAuth, (req: AuthenticatedRequest, 
   });
 });
 
-app.delete('/api/submissions/:id', requireAuth, (req: AuthenticatedRequest, res: Response): void => {
+app.delete('/api/submissions/:id', requireAuth, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
   const user = req.authUser!;
   const idx = dbState.submissions.findIndex((s) => s.id === req.params.id);
   if (idx === -1) {
@@ -2217,7 +2492,7 @@ app.delete('/api/submissions/:id', requireAuth, (req: AuthenticatedRequest, res:
     parentTask.updatedAt = new Date().toISOString();
   }
 
-  persistDb();
+  await persistDbAsync();
   broadcastSubmissionEvent('submission:deleted', { submissionId: target.id, task: parentTask }, target.studentId);
   if (parentTask) {
     broadcastTaskEvent({ type: 'task:updated', task: parentTask });
@@ -2331,7 +2606,7 @@ app.post('/api/auth/verify-reset-token', (req: Request, res: Response): void => 
   });
 });
 
-app.post('/api/auth/reset-password', (req: Request, res: Response): void => {
+app.post('/api/auth/reset-password', async (req: Request, res: Response): Promise<void> => {
   const { token, newPassword } = req.body || {};
   if (!token || !newPassword) {
     res.status(400).json({ success: false, message: 'Token dan kata sandi baru wajib diisi.' });
@@ -2367,7 +2642,7 @@ app.post('/api/auth/reset-password', (req: Request, res: Response): void => {
   const user = dbState.users.find((u) => u.email.toLowerCase() === record.email.toLowerCase());
   if (user) {
     user.passwordHash = hashPasswordScrypt(newPassword);
-    persistDb();
+    await persistDbAsync();
   }
 
   res.json({
@@ -2377,10 +2652,21 @@ app.post('/api/auth/reset-password', (req: Request, res: Response): void => {
   });
 });
 
+// JSON 404 catch-all for unmatched /api/* endpoints (never return HTML 404 for API paths)
+app.use('/api', (req: Request, res: Response): void => {
+  res.status(404).json({
+    success: false,
+    code: 'ENDPOINT_NOT_FOUND',
+    message: `Endpoint API ${req.method} ${req.originalUrl || req.url} tidak ditemukan di server.`,
+  });
+});
+
 async function startServer() {
   const isProduction = process.env.NODE_ENV === 'production';
 
   if (!isProduction) {
+    const vitePkg = 'vite';
+    const { createServer: createViteServer } = await import(vitePkg);
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
@@ -2479,4 +2765,8 @@ async function startServer() {
   });
 }
 
-startServer();
+if (!IS_SERVERLESS) {
+  startServer();
+}
+
+export default app;

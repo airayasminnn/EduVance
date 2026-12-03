@@ -9,15 +9,23 @@ CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
 CREATE TABLE IF NOT EXISTS users (
     id VARCHAR(64) PRIMARY KEY,
     name VARCHAR(150) NOT NULL,
+    username VARCHAR(64) UNIQUE,
     email VARCHAR(150) UNIQUE NOT NULL,
     password_hash VARCHAR(255) NOT NULL,
-    role VARCHAR(20) NOT NULL CHECK (role IN ('admin', 'guru', 'murid')),
+    role VARCHAR(20) NOT NULL CHECK (role IN ('admin', 'guru', 'siswa', 'murid')),
     avatar TEXT,
     nip_or_nis VARCHAR(50) NOT NULL,
     class_name VARCHAR(50),
+    subject_taught VARCHAR(150),
+    major VARCHAR(150),
+    school VARCHAR(150) DEFAULT 'SMKN 46 Jakarta',
     phone VARCHAR(30),
     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 );
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_lower
+    ON users (LOWER(username))
+    WHERE username IS NOT NULL;
 
 -- 2. Tabel Mata Pelajaran (Subjects)
 CREATE TABLE IF NOT EXISTS subjects (

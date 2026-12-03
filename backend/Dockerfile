@@ -11,8 +11,8 @@ RUN go mod download || true
 
 COPY . .
 
-# Build binary statis Linux 64-bit
-RUN CGO_ENABLED=0 GOOS=linux go build -o server main.go
+# Pastikan go.sum sinkron dan build binary statis Linux 64-bit
+RUN go mod tidy && CGO_ENABLED=0 GOOS=linux go build -o server main.go
 
 # Production stage minimal
 FROM alpine:3.19
