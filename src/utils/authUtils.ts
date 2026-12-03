@@ -238,6 +238,16 @@ const buildApiHeaders = (token: string | null, includeJsonContentType = false): 
   return headers;
 };
 
+const safeParseJson = async (res: globalThis.Response): Promise<Record<string, any>> => {
+  try {
+    const raw = await res.text();
+    if (!raw || !raw.trim()) return {};
+    return JSON.parse(raw);
+  } catch {
+    return {};
+  }
+};
+
 export const loginSchoolUserApi = async (
   identifier: string,
   password: string
@@ -249,7 +259,7 @@ export const loginSchoolUserApi = async (
       headers: buildApiHeaders(null, true),
       body: JSON.stringify({ identifier, password }),
     });
-    const data = await res.json();
+    const data = await safeParseJson(res);
     return {
       ok: res.ok && Boolean(data.success),
       status: res.status,
@@ -273,7 +283,7 @@ export const loginAdminUserApi = async (
       headers: buildApiHeaders(null, true),
       body: JSON.stringify({ username, password }),
     });
-    const data = await res.json();
+    const data = await safeParseJson(res);
     return {
       ok: res.ok && Boolean(data.success),
       status: res.status,
@@ -296,7 +306,7 @@ export const registerSchoolUserApi = async (
       headers: buildApiHeaders(null, true),
       body: JSON.stringify(payload),
     });
-    const data = await res.json();
+    const data = await safeParseJson(res);
     return {
       ok: res.ok && Boolean(data.success),
       status: res.status,
@@ -327,10 +337,11 @@ export const verifySessionApi = async (token: string | null): Promise<AuthApiRes
       credentials: 'include',
       headers: buildApiHeaders(token),
     });
-    const data = await res.json();
+    const data = await safeParseJson(res);
     return {
       ok: res.ok && Boolean(data.success),
       status: res.status,
+      token: typeof data.token === 'string' ? data.token : undefined,
       user: data.user,
       message: data.message,
     };
@@ -546,21 +557,23 @@ export const fetchTasksApi = async (
       credentials: 'include',
       headers: buildApiHeaders(token),
     });
-    const data = await res.json();
+    const data = await safeParseJson(res);
     return {
       ok: res.ok && Boolean(data.success),
       status: res.status,
       tasks: Array.isArray(data.tasks) ? data.tasks : undefined,
-      message: data.message,
+      message: data.message || (!res.ok ? `Gagal memuat tugas (HTTP ${res.status}).` : undefined),
     };
   } catch {
-    return { ok: false, offlineFallback: true, message: 'Gagal terhubung ke server untuk memuat tugas.' };
+    return { ok: false, offlineFallback: true, message: 'Tidak dapat terhubung ke server untuk memuat tugas.' };
   }
 };
 
 export const createTaskApi = async (
   token: string | null,
-  payload: Omit<Task, 'id' | 'createdAt' | 'createdBy' | 'creatorName' | 'creatorRole'>
+  payload: Omit<Task, 'id' | 'createdAt' | 'createdBy' | 'creatorName' | 'creatorRole'> & {
+    clientRequestId?: string;
+  }
 ): Promise<{
   ok: boolean;
   status?: number;
@@ -576,16 +589,27 @@ export const createTaskApi = async (
       headers: buildApiHeaders(token, true),
       body: JSON.stringify(payload),
     });
-    const data = await res.json();
+    const data = await safeParseJson(res);
+    const fallbackStatusMsg = !res.ok
+      ? res.status === 401
+        ? 'Sesi otentikasi tidak valid atau telah berakhir. Silakan login kembali.'
+        : res.status === 403
+        ? 'Anda tidak memiliki hak akses untuk membuat tugas.'
+        : `Server mengembalikan status ${res.status} saat menyimpan tugas.`
+      : undefined;
     return {
       ok: res.ok && Boolean(data.success),
       status: res.status,
       task: data.task,
       notifiedStudentsCount: data.notifiedStudentsCount,
-      message: data.message,
+      message: data.message || fallbackStatusMsg,
     };
   } catch {
-    return { ok: false, offlineFallback: true, message: 'Gagal menghubungi server saat menyimpan tugas.' };
+    return {
+      ok: false,
+      offlineFallback: true,
+      message: 'Tidak dapat menghubungi server saat menyimpan tugas. Periksa koneksi jaringan Anda.',
+    };
   }
 };
 
@@ -601,15 +625,24 @@ export const updateTaskApi = async (
       headers: buildApiHeaders(token, true),
       body: JSON.stringify(payload),
     });
-    const data = await res.json();
+    const data = await safeParseJson(res);
+    const fallbackStatusMsg = !res.ok
+      ? res.status === 401
+        ? 'Sesi otentikasi berakhir. Silakan login kembali.'
+        : `Server mengembalikan status ${res.status} saat memperbarui tugas.`
+      : undefined;
     return {
       ok: res.ok && Boolean(data.success),
       status: res.status,
       task: data.task,
-      message: data.message,
+      message: data.message || fallbackStatusMsg,
     };
   } catch {
-    return { ok: false, offlineFallback: true, message: 'Gagal menghubungi server saat memperbarui tugas.' };
+    return {
+      ok: false,
+      offlineFallback: true,
+      message: 'Tidak dapat menghubungi server saat memperbarui tugas. Periksa koneksi jaringan Anda.',
+    };
   }
 };
 

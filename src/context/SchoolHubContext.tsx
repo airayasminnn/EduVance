@@ -90,6 +90,11 @@ export interface ConfirmDialogConfig {
   onCancel?: () => void;
 }
 
+export interface TaskSaveResult {
+  success: boolean;
+  message?: string;
+}
+
 interface SchoolHubContextType {
   // Auth & RBAC
   isLoggedIn: boolean;
@@ -124,8 +129,12 @@ interface SchoolHubContextType {
   reloadTasksAndNotifications: () => Promise<void>;
   selectedTaskIdForDetail: string | null;
   setSelectedTaskIdForDetail: (id: string | null) => void;
-  addTask: (task: Omit<Task, 'id' | 'createdAt' | 'createdBy' | 'creatorName' | 'creatorRole'>) => Promise<boolean>;
-  updateTask: (id: string, task: Partial<Task>) => Promise<boolean>;
+  addTask: (
+    task: Omit<Task, 'id' | 'createdAt' | 'createdBy' | 'creatorName' | 'creatorRole'> & {
+      clientRequestId?: string;
+    }
+  ) => Promise<TaskSaveResult>;
+  updateTask: (id: string, task: Partial<Task>) => Promise<TaskSaveResult>;
   deleteTask: (id: string) => Promise<boolean>;
   deleteMultipleTasks: (ids: string[]) => Promise<boolean>;
   toggleTaskStatus: (id: string) => Promise<void>;
@@ -408,6 +417,10 @@ export const SchoolHubProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
     verifySessionApi(authTokenRef.current).then((res) => {
       if (res.ok && res.user) {
+        if (res.token) {
+          authTokenRef.current = res.token;
+          setAuthToken(res.token);
+        }
         setCurrentUser(res.user);
         setIsLoggedIn(true);
         setIsAdminVerified(res.user.role === 'admin');
@@ -665,6 +678,7 @@ export const SchoolHubProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     };
 
     if (apiRes.token) {
+      authTokenRef.current = apiRes.token;
       setAuthToken(apiRes.token);
     }
     setAccounts((prev) => [...prev, newAccount]);
@@ -787,7 +801,10 @@ export const SchoolHubProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         return { success: false, reason, message: msg };
       }
 
-      if (apiRes.token) setAuthToken(apiRes.token);
+      if (apiRes.token) {
+        authTokenRef.current = apiRes.token;
+        setAuthToken(apiRes.token);
+      }
       const isRoleAdmin = apiRes.user.role === 'admin' && Boolean(apiRes.token);
       setIsAdminVerified(isRoleAdmin);
 
@@ -887,6 +904,7 @@ export const SchoolHubProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         return { success: false, reason, message: msg };
       }
 
+      authTokenRef.current = apiRes.token;
       setAuthToken(apiRes.token);
       setIsAdminVerified(true);
 
@@ -1247,6 +1265,14 @@ export const SchoolHubProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           switch (msg.type) {
             case 'task:created': {
               if (!msg.task) break;
+              if (
+                currentUser.role === 'siswa' &&
+                msg.task.targetGrade &&
+                msg.task.targetGrade !== 'Semua Kelas' &&
+                msg.task.targetGrade.toLowerCase() !== (currentUser.grade || '').toLowerCase()
+              ) {
+                break;
+              }
               setTasks((prev) => {
                 if (prev.some((t) => t.id === msg.task.id)) return prev;
                 return [msg.task, ...prev];
@@ -1255,6 +1281,15 @@ export const SchoolHubProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             }
             case 'task:updated': {
               if (!msg.task) break;
+              if (
+                currentUser.role === 'siswa' &&
+                msg.task.targetGrade &&
+                msg.task.targetGrade !== 'Semua Kelas' &&
+                msg.task.targetGrade.toLowerCase() !== (currentUser.grade || '').toLowerCase()
+              ) {
+                setTasks((prev) => prev.filter((t) => t.id !== msg.task.id));
+                break;
+              }
               setTasks((prev) => {
                 const exists = prev.some((t) => t.id === msg.task.id);
                 if (!exists) return [msg.task, ...prev];
@@ -1362,17 +1397,25 @@ export const SchoolHubProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   // ================= TASKS WITH RBAC & DATABASE PERSISTENCE =================
   const addTask = async (
-    taskData: Omit<Task, 'id' | 'createdAt' | 'createdBy' | 'creatorName' | 'creatorRole'>
-  ): Promise<boolean> => {
+    taskData: Omit<Task, 'id' | 'createdAt' | 'createdBy' | 'creatorName' | 'creatorRole'> & {
+      clientRequestId?: string;
+    }
+  ): Promise<TaskSaveResult> => {
     if (currentUser.role === 'siswa') {
-      showToast('Akses ditolak: Siswa tidak diizinkan membuat tugas baru.', 'error');
-      return false;
+      const msg = 'Akses ditolak: Siswa tidak diizinkan membuat tugas baru.';
+      showToast(msg, 'error');
+      return { success: false, message: msg };
     }
 
     const res = await createTaskApi(authTokenRef.current, taskData);
     if (!res.ok || !res.task) {
-      showToast(res.message || 'Gagal menyimpan tugas ke database. Pastikan server aktif dan coba lagi.', 'error');
-      return false;
+      const errMsg =
+        res.status === 401
+          ? 'Sesi login Anda tidak valid atau telah berakhir. Silakan logout lalu login kembali dengan akun Guru Anda.'
+          : res.message || 'Gagal menyimpan tugas ke database. Pastikan server aktif dan coba lagi.';
+      console.error('[SchoolHub] addTask failed:', { status: res.status, message: errMsg });
+      showToast(errMsg, 'error');
+      return { success: false, message: errMsg };
     }
 
     const savedTask = res.task;
@@ -1383,30 +1426,36 @@ export const SchoolHubProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     logActivity(`Membuat tugas baru "${savedTask.title}" (${savedTask.subject})`, 'task');
     showToast(
       res.notifiedStudentsCount && res.notifiedStudentsCount > 0
-        ? `Tugas "${savedTask.title}" diterbitkan & notifikasi dikirim ke ${res.notifiedStudentsCount} Siswa!`
-        : `Tugas "${savedTask.title}" berhasil disimpan dan diterbitkan!`,
+        ? `Tugas berhasil ditambahkan dan dikirim ke ${res.notifiedStudentsCount} Siswa!`
+        : 'Tugas berhasil ditambahkan!',
       'success'
     );
-    return true;
+    return { success: true, message: 'Tugas berhasil ditambahkan' };
   };
 
-  const updateTask = async (id: string, updatedFields: Partial<Task>): Promise<boolean> => {
+  const updateTask = async (id: string, updatedFields: Partial<Task>): Promise<TaskSaveResult> => {
     if (currentUser.role === 'siswa') {
-      showToast('Akses ditolak: Siswa tidak diizinkan mengubah data tugas.', 'error');
-      return false;
+      const msg = 'Akses ditolak: Siswa tidak diizinkan mengubah data tugas.';
+      showToast(msg, 'error');
+      return { success: false, message: msg };
     }
 
     const res = await updateTaskApi(authTokenRef.current, id, updatedFields);
     if (!res.ok || !res.task) {
-      showToast(res.message || 'Gagal memperbarui tugas di server.', 'error');
-      return false;
+      const errMsg =
+        res.status === 401
+          ? 'Sesi login Anda tidak valid atau telah berakhir. Silakan logout lalu login kembali.'
+          : res.message || 'Gagal memperbarui tugas di server.';
+      console.error('[SchoolHub] updateTask failed:', { status: res.status, message: errMsg });
+      showToast(errMsg, 'error');
+      return { success: false, message: errMsg };
     }
 
     const updatedTask = res.task;
     setTasks((prev) => prev.map((task) => (task.id === id ? updatedTask : task)));
     logActivity(`Memperbarui tugas "${updatedTask.title}"`, 'task');
     showToast('Perubahan tugas berhasil disimpan!', 'success');
-    return true;
+    return { success: true, message: 'Perubahan tugas berhasil disimpan!' };
   };
 
   const deleteTask = async (id: string): Promise<boolean> => {

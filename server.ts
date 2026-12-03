@@ -119,6 +119,7 @@ interface StoredTask {
   creatorRole: UserRole;
   targetGrade?: string;
   completedByStudentIds?: string[];
+  clientRequestId?: string;
 }
 
 interface StoredNotification {
@@ -672,7 +673,14 @@ const requireAdminAuth = (req: AuthenticatedRequest, res: Response, next: NextFu
 // REAL-TIME WEBSOCKET SERVER (/ws)
 // =========================================================
 const wsClientsByUserId = new Map<string, Set<WebSocket>>();
-const wsUserInfo = new WeakMap<WebSocket, { userId: string; role: UserRole }>();
+const wsUserInfo = new WeakMap<WebSocket, { userId: string; role: UserRole; grade?: string }>();
+
+const isTaskTargetedToStudent = (task: Pick<StoredTask, 'targetGrade'>, studentGrade?: string): boolean => {
+  const target = (task.targetGrade || '').trim();
+  if (!target || target.toLowerCase() === 'semua kelas') return true;
+  if (!studentGrade) return false;
+  return target.toLowerCase() === studentGrade.trim().toLowerCase();
+};
 
 const sendWsPayload = (ws: WebSocket, payload: unknown): void => {
   if (ws.readyState === WebSocket.OPEN) {
@@ -684,9 +692,13 @@ const sendWsPayload = (ws: WebSocket, payload: unknown): void => {
   }
 };
 
-const broadcastTaskEvent = (payload: Record<string, unknown>): void => {
+const broadcastTaskEvent = (payload: Record<string, unknown>, targetGrade?: string): void => {
   for (const socketSet of wsClientsByUserId.values()) {
     for (const ws of socketSet) {
+      const info = wsUserInfo.get(ws);
+      if (info?.role === 'siswa' && targetGrade && !isTaskTargetedToStudent({ targetGrade }, info.grade)) {
+        continue;
+      }
       sendWsPayload(ws, payload);
     }
   }
@@ -1201,11 +1213,14 @@ app.post('/api/auth/logout', (req: Request, res: Response): void => {
   res.json({ success: true, message: 'Berhasil keluar dari sesi.' });
 });
 
-// API Endpoint: Verify Authenticated Session & Role
+// API Endpoint: Verify Authenticated Session & Role (also refreshes Bearer token for client memory)
 app.get('/api/auth/me', requireAuth, (req: AuthenticatedRequest, res: Response): void => {
+  const user = req.authUser!;
+  const refreshedToken = signAuthToken(user);
   res.json({
     success: true,
-    user: sanitizeUser(req.authUser!),
+    token: refreshedToken,
+    user: sanitizeUser(user),
   });
 });
 
@@ -1550,192 +1565,259 @@ app.delete('/api/schedules/:id', requireAuth, (req: AuthenticatedRequest, res: R
 // =========================================================
 // TASKS (TUGAS & PR), NOTIFICATIONS & SUBMISSIONS API
 // =========================================================
-app.get('/api/tasks', requireAuth, (_req: AuthenticatedRequest, res: Response): void => {
-  const sorted = [...dbState.tasks].sort(
-    (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
-  );
-  res.json({ success: true, tasks: sorted });
+app.get('/api/tasks', requireAuth, (req: AuthenticatedRequest, res: Response): void => {
+  try {
+    const user = req.authUser!;
+    const filtered =
+      user.role === 'siswa'
+        ? dbState.tasks.filter((t) => isTaskTargetedToStudent(t, user.grade))
+        : dbState.tasks;
+    const sorted = [...filtered].sort(
+      (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+    );
+    res.json({ success: true, tasks: sorted });
+  } catch (err) {
+    console.error('[GET /api/tasks] Failed to fetch tasks:', err);
+    res.status(500).json({ success: false, message: 'Gagal memuat daftar tugas dari database.' });
+  }
 });
 
 app.post('/api/tasks', requireAuth, (req: AuthenticatedRequest, res: Response): void => {
-  const user = req.authUser!;
-  if (user.role === 'siswa') {
-    res.status(403).json({
-      success: false,
-      message: 'Akses ditolak: Siswa hanya dapat melihat tugas dan mengumpulkan jawaban.',
+  try {
+    const user = req.authUser!;
+    if (user.role === 'siswa') {
+      console.warn(`[POST /api/tasks] Forbidden: Siswa (${user.id}) attempted to create task.`);
+      res.status(403).json({
+        success: false,
+        message: 'Akses ditolak: Hanya akun Guru atau Admin yang dapat membuat tugas baru.',
+      });
+      return;
+    }
+
+    const { title, description, subject, deadline, priority, targetGrade, clientRequestId } = req.body || {};
+
+    if (typeof title !== 'string' || !title.trim()) {
+      console.warn(`[POST /api/tasks] Validation error by ${user.id}: missing title`);
+      res.status(400).json({ success: false, message: 'Judul tugas wajib diisi.' });
+      return;
+    }
+    if (typeof subject !== 'string' || !subject.trim()) {
+      console.warn(`[POST /api/tasks] Validation error by ${user.id}: missing subject`);
+      res.status(400).json({ success: false, message: 'Mata pelajaran wajib dipilih.' });
+      return;
+    }
+    if (typeof deadline !== 'string' || !deadline.trim() || Number.isNaN(new Date(deadline).getTime())) {
+      console.warn(`[POST /api/tasks] Validation error by ${user.id}: invalid deadline "${String(deadline)}"`);
+      res.status(400).json({ success: false, message: 'Batas pengumpulan (deadline) wajib valid.' });
+      return;
+    }
+
+    const cleanTitle = title.trim();
+    const cleanSubject = subject.trim();
+    const cleanDeadline = new Date(deadline.trim()).toISOString();
+    const cleanTargetGrade = typeof targetGrade === 'string' && targetGrade.trim() ? targetGrade.trim() : 'Semua Kelas';
+    const cleanRequestId = typeof clientRequestId === 'string' && clientRequestId.trim() ? clientRequestId.trim() : undefined;
+
+    // Idempotency / anti-double-click guard
+    const nowMs = Date.now();
+    const duplicateTask = dbState.tasks.find((t) => {
+      if (cleanRequestId && t.clientRequestId && t.clientRequestId === cleanRequestId) return true;
+      const ageMs = nowMs - new Date(t.createdAt).getTime();
+      return (
+        ageMs >= 0 &&
+        ageMs < 10000 &&
+        t.createdBy === user.id &&
+        t.title === cleanTitle &&
+        t.subject === cleanSubject &&
+        t.deadline === cleanDeadline
+      );
     });
-    return;
-  }
 
-  const { title, description, subject, deadline, priority, targetGrade } = req.body || {};
+    if (duplicateTask) {
+      const existingNotifCount = dbState.notifications.filter(
+        (n) => n.relatedId === duplicateTask.id && n.type === 'task_new'
+      ).length;
+      res.status(200).json({
+        success: true,
+        task: duplicateTask,
+        notifiedStudentsCount: existingNotifCount,
+        message: 'Tugas berhasil ditambahkan.',
+      });
+      return;
+    }
 
-  if (typeof title !== 'string' || !title.trim()) {
-    res.status(400).json({ success: false, message: 'Judul tugas wajib diisi.' });
-    return;
-  }
-  if (typeof subject !== 'string' || !subject.trim()) {
-    res.status(400).json({ success: false, message: 'Mata pelajaran wajib dipilih.' });
-    return;
-  }
-  if (typeof deadline !== 'string' || !deadline.trim() || Number.isNaN(new Date(deadline).getTime())) {
-    res.status(400).json({ success: false, message: 'Batas pengumpulan (deadline) wajib valid.' });
-    return;
-  }
+    const cleanPriority: 'low' | 'medium' | 'high' =
+      priority === 'low' || priority === 'high' || priority === 'medium' ? priority : 'medium';
 
-  const cleanPriority: 'low' | 'medium' | 'high' =
-    priority === 'low' || priority === 'high' || priority === 'medium' ? priority : 'medium';
-
-  const nowIso = new Date().toISOString();
-  const newTask: StoredTask = {
-    id: `tsk_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
-    title: title.trim(),
-    description: typeof description === 'string' ? description.trim() : '',
-    subject: subject.trim(),
-    deadline: deadline.trim(),
-    priority: cleanPriority,
-    status: 'pending',
-    createdAt: nowIso,
-    updatedAt: nowIso,
-    createdBy: user.id,
-    creatorName: user.name,
-    creatorRole: user.role,
-    targetGrade: typeof targetGrade === 'string' && targetGrade.trim() ? targetGrade.trim() : 'Semua Kelas',
-    completedByStudentIds: [],
-  };
-
-  // Step 1: Save & persist task FIRST before generating any notifications
-  dbState.tasks.unshift(newTask);
-  persistDb();
-
-  // Step 2: Generate persistent notifications for ALL Siswa accounts without duplicates
-  const studentUsers = dbState.users.filter((u) => u.role === 'siswa');
-  const formattedDeadline = formatDeadlineIndonesian(newTask.deadline);
-  const createdNotifications: StoredNotification[] = [];
-
-  for (const student of studentUsers) {
-    const alreadyExists = dbState.notifications.some(
-      (n) => n.recipientId === student.id && n.relatedId === newTask.id && n.type === 'task_new'
-    );
-    if (alreadyExists) continue;
-
-    const notif: StoredNotification = {
-      id: `notif_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
-      recipientId: student.id,
-      title: 'Tugas Baru!',
-      message: `${user.name} telah memberikan tugas baru.\nMata Pelajaran: ${newTask.subject}\nJudul: ${newTask.title}\nDeadline: ${formattedDeadline}\nKlik untuk melihat detail tugas.`,
-      type: 'task_new',
-      timestamp: nowIso,
-      isRead: false,
-      relatedId: newTask.id,
-      taskTitle: newTask.title,
-      subject: newTask.subject,
-      teacherName: user.name,
-      deadline: newTask.deadline,
+    const nowIso = new Date().toISOString();
+    const newTask: StoredTask = {
+      id: `tsk_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+      title: cleanTitle,
+      description: typeof description === 'string' ? description.trim() : '',
+      subject: cleanSubject,
+      deadline: cleanDeadline,
+      priority: cleanPriority,
+      status: 'pending',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      createdBy: user.id,
+      creatorName: user.name,
+      creatorRole: user.role,
+      targetGrade: cleanTargetGrade,
+      completedByStudentIds: [],
+      clientRequestId: cleanRequestId,
     };
 
-    dbState.notifications.unshift(notif);
-    createdNotifications.push(notif);
-  }
-
-  if (createdNotifications.length > 0) {
+    // Step 1: Save & persist task FIRST before generating any notifications
+    dbState.tasks.unshift(newTask);
     persistDb();
-  }
 
-  // Step 3: Push real-time WebSocket updates to connected clients
-  broadcastTaskEvent({ type: 'task:created', task: newTask });
-  for (const notif of createdNotifications) {
-    sendNotificationToUser(notif.recipientId, notif);
-  }
+    // Step 2: Generate persistent notifications for targeted Siswa accounts without duplicates
+    const studentUsers = dbState.users.filter(
+      (u) => u.role === 'siswa' && isTaskTargetedToStudent(newTask, u.grade)
+    );
+    const formattedDeadline = formatDeadlineIndonesian(newTask.deadline);
+    const createdNotifications: StoredNotification[] = [];
 
-  res.status(201).json({
-    success: true,
-    task: newTask,
-    notifiedStudentsCount: createdNotifications.length,
-    message: `Tugas "${newTask.title}" berhasil disimpan dan dikirim ke ${createdNotifications.length} akun Siswa.`,
-  });
+    for (const student of studentUsers) {
+      const alreadyExists = dbState.notifications.some(
+        (n) => n.recipientId === student.id && n.relatedId === newTask.id && n.type === 'task_new'
+      );
+      if (alreadyExists) continue;
+
+      const notif: StoredNotification = {
+        id: `notif_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
+        recipientId: student.id,
+        title: 'Tugas Baru!',
+        message: `${user.name} telah memberikan tugas baru.\nMata Pelajaran: ${newTask.subject}\nJudul: ${newTask.title}\nDeadline: ${formattedDeadline}\nKlik untuk melihat detail tugas.`,
+        type: 'task_new',
+        timestamp: nowIso,
+        isRead: false,
+        relatedId: newTask.id,
+        taskTitle: newTask.title,
+        subject: newTask.subject,
+        teacherName: user.name,
+        deadline: newTask.deadline,
+      };
+
+      dbState.notifications.unshift(notif);
+      createdNotifications.push(notif);
+    }
+
+    if (createdNotifications.length > 0) {
+      persistDb();
+    }
+
+    // Step 3: Push real-time WebSocket updates to connected targeted clients
+    broadcastTaskEvent({ type: 'task:created', task: newTask }, newTask.targetGrade);
+    for (const notif of createdNotifications) {
+      sendNotificationToUser(notif.recipientId, notif);
+    }
+
+    res.status(201).json({
+      success: true,
+      task: newTask,
+      notifiedStudentsCount: createdNotifications.length,
+      message: `Tugas "${newTask.title}" berhasil ditambahkan dan dikirim ke ${createdNotifications.length} akun Siswa.`,
+    });
+  } catch (err) {
+    console.error('[POST /api/tasks] Failed to store task:', err);
+    res.status(500).json({
+      success: false,
+      message: 'Terjadi kesalahan pada database server saat menyimpan tugas. Silakan coba kembali.',
+    });
+  }
 });
 
 app.put('/api/tasks/:id', requireAuth, (req: AuthenticatedRequest, res: Response): void => {
-  const user = req.authUser!;
-  if (user.role === 'siswa') {
-    res.status(403).json({
-      success: false,
-      message: 'Akses ditolak: Siswa tidak boleh mengubah tugas yang dibuat Guru.',
+  try {
+    const user = req.authUser!;
+    if (user.role === 'siswa') {
+      res.status(403).json({
+        success: false,
+        message: 'Akses ditolak: Siswa tidak boleh mengubah tugas yang dibuat Guru.',
+      });
+      return;
+    }
+
+    const task = dbState.tasks.find((t) => t.id === req.params.id);
+    if (!task) {
+      res.status(404).json({ success: false, message: 'Tugas tidak ditemukan.' });
+      return;
+    }
+
+    if (user.role !== 'admin' && task.createdBy !== user.id) {
+      res.status(403).json({
+        success: false,
+        message: 'Akses ditolak: Anda hanya dapat mengubah tugas yang Anda buat sendiri.',
+      });
+      return;
+    }
+
+    const { title, description, subject, deadline, priority, targetGrade, status } = req.body || {};
+    if (title !== undefined) {
+      if (typeof title !== 'string' || !title.trim()) {
+        res.status(400).json({ success: false, message: 'Judul tugas tidak boleh kosong.' });
+        return;
+      }
+      task.title = title.trim();
+    }
+    if (description !== undefined && typeof description === 'string') {
+      task.description = description.trim();
+    }
+    if (subject !== undefined) {
+      if (typeof subject !== 'string' || !subject.trim()) {
+        res.status(400).json({ success: false, message: 'Mata pelajaran tidak boleh kosong.' });
+        return;
+      }
+      task.subject = subject.trim();
+    }
+    if (deadline !== undefined) {
+      if (typeof deadline !== 'string' || !deadline.trim() || Number.isNaN(new Date(deadline).getTime())) {
+        res.status(400).json({ success: false, message: 'Format deadline tidak valid.' });
+        return;
+      }
+      task.deadline = new Date(deadline.trim()).toISOString();
+    }
+    if (priority === 'low' || priority === 'medium' || priority === 'high') {
+      task.priority = priority;
+    }
+    if (typeof targetGrade === 'string' && targetGrade.trim()) {
+      task.targetGrade = targetGrade.trim();
+    }
+    if (status === 'pending' || status === 'completed') {
+      task.status = status;
+      task.completedAt = status === 'completed' ? new Date().toISOString() : undefined;
+    }
+
+    task.updatedAt = new Date().toISOString();
+
+    // Keep any linked notification metadata synchronized with updated task info
+    const formattedDeadline = formatDeadlineIndonesian(task.deadline);
+    for (const notif of dbState.notifications) {
+      if (notif.relatedId === task.id && notif.type === 'task_new') {
+        notif.taskTitle = task.title;
+        notif.subject = task.subject;
+        notif.deadline = task.deadline;
+        notif.message = `${task.creatorName} telah memberikan tugas baru.\nMata Pelajaran: ${task.subject}\nJudul: ${task.title}\nDeadline: ${formattedDeadline}\nKlik untuk melihat detail tugas.`;
+      }
+    }
+
+    persistDb();
+    broadcastTaskEvent({ type: 'task:updated', task }, task.targetGrade);
+
+    res.json({
+      success: true,
+      task,
+      message: `Tugas "${task.title}" berhasil diperbarui.`,
     });
-    return;
-  }
-
-  const task = dbState.tasks.find((t) => t.id === req.params.id);
-  if (!task) {
-    res.status(404).json({ success: false, message: 'Tugas tidak ditemukan.' });
-    return;
-  }
-
-  if (user.role !== 'admin' && task.createdBy !== user.id) {
-    res.status(403).json({
+  } catch (err) {
+    console.error('[PUT /api/tasks/:id] Failed to update task:', err);
+    res.status(500).json({
       success: false,
-      message: 'Akses ditolak: Anda hanya dapat mengubah tugas yang Anda buat sendiri.',
+      message: 'Terjadi kesalahan pada database server saat memperbarui tugas.',
     });
-    return;
   }
-
-  const { title, description, subject, deadline, priority, targetGrade, status } = req.body || {};
-  if (title !== undefined) {
-    if (typeof title !== 'string' || !title.trim()) {
-      res.status(400).json({ success: false, message: 'Judul tugas tidak boleh kosong.' });
-      return;
-    }
-    task.title = title.trim();
-  }
-  if (description !== undefined && typeof description === 'string') {
-    task.description = description.trim();
-  }
-  if (subject !== undefined) {
-    if (typeof subject !== 'string' || !subject.trim()) {
-      res.status(400).json({ success: false, message: 'Mata pelajaran tidak boleh kosong.' });
-      return;
-    }
-    task.subject = subject.trim();
-  }
-  if (deadline !== undefined) {
-    if (typeof deadline !== 'string' || !deadline.trim() || Number.isNaN(new Date(deadline).getTime())) {
-      res.status(400).json({ success: false, message: 'Format deadline tidak valid.' });
-      return;
-    }
-    task.deadline = deadline.trim();
-  }
-  if (priority === 'low' || priority === 'medium' || priority === 'high') {
-    task.priority = priority;
-  }
-  if (typeof targetGrade === 'string' && targetGrade.trim()) {
-    task.targetGrade = targetGrade.trim();
-  }
-  if (status === 'pending' || status === 'completed') {
-    task.status = status;
-    task.completedAt = status === 'completed' ? new Date().toISOString() : undefined;
-  }
-
-  task.updatedAt = new Date().toISOString();
-
-  // Keep any linked notification metadata synchronized with updated task info
-  const formattedDeadline = formatDeadlineIndonesian(task.deadline);
-  for (const notif of dbState.notifications) {
-    if (notif.relatedId === task.id && notif.type === 'task_new') {
-      notif.taskTitle = task.title;
-      notif.subject = task.subject;
-      notif.deadline = task.deadline;
-      notif.message = `${task.creatorName} telah memberikan tugas baru.\nMata Pelajaran: ${task.subject}\nJudul: ${task.title}\nDeadline: ${formattedDeadline}\nKlik untuk melihat detail tugas.`;
-    }
-  }
-
-  persistDb();
-  broadcastTaskEvent({ type: 'task:updated', task });
-
-  res.json({
-    success: true,
-    task,
-    message: `Tugas "${task.title}" berhasil diperbarui.`,
-  });
 });
 
 app.post('/api/tasks/:id/toggle-complete', requireAuth, (req: AuthenticatedRequest, res: Response): void => {
@@ -2329,7 +2411,7 @@ async function startServer() {
       wsClientsByUserId.set(user.id, userSockets);
     }
     userSockets.add(ws);
-    wsUserInfo.set(ws, { userId: user.id, role: user.role });
+    wsUserInfo.set(ws, { userId: user.id, role: user.role, grade: user.grade });
 
     sendWsPayload(ws, {
       type: 'ws:connected',
