@@ -15,6 +15,7 @@ import {
   X,
   Layers,
   FileText,
+  CheckSquare,
 } from 'lucide-react';
 import { useSchoolHub } from '../../context/SchoolHubContext';
 import { Note, NoteCategory } from '../../types';
@@ -45,9 +46,20 @@ export const NotesPage: React.FC = () => {
   const [selectedSubject, setSelectedSubject] = useState<string>('all');
 
   // Multi-delete and pagination states
+  const [isSelectionMode, setIsSelectionMode] = useState(false);
   const [selectedNoteIds, setSelectedNoteIds] = useState<string[]>([]);
   const [currentPage, setCurrentPage] = useState(1);
   const [pageSize, setPageSize] = useState(10);
+
+  const handleEnterSelectionMode = () => {
+    setIsSelectionMode(true);
+    setSelectedNoteIds([]);
+  };
+
+  const handleExitSelectionMode = () => {
+    setIsSelectionMode(false);
+    setSelectedNoteIds([]);
+  };
 
   const handleSearchChange = (q: string) => {
     setSearchQuery(q);
@@ -72,7 +84,11 @@ export const NotesPage: React.FC = () => {
 
   const handleToggleSelectNote = (id: string) => {
     const target = notes.find((n) => n.id === id);
-    if (!target || !canModifyNote(target)) return;
+    if (!target) return;
+    if (!canModifyNote(target)) {
+      showToast('Catatan milik pengguna lain tidak dapat dipilih untuk dihapus.', 'warning');
+      return;
+    }
     setSelectedNoteIds((prev) =>
       prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
     );
@@ -80,7 +96,10 @@ export const NotesPage: React.FC = () => {
 
   const handleSelectAllNotes = (pageNotes: Note[]) => {
     const selectable = pageNotes.filter(canModifyNote).map((n) => n.id);
-    if (selectable.length === 0) return;
+    if (selectable.length === 0) {
+      showToast('Tidak ada catatan milik Anda di halaman ini yang dapat dipilih.', 'info');
+      return;
+    }
     const allSelected = selectable.every((id) => selectedNoteIds.includes(id));
     if (allSelected) {
       setSelectedNoteIds((prev) => prev.filter((id) => !selectable.includes(id)));
@@ -91,18 +110,20 @@ export const NotesPage: React.FC = () => {
 
   const handleMultideleteNotes = () => {
     if (selectedNoteIds.length === 0) return;
+    const idsToDelete = [...selectedNoteIds];
     requestConfirm({
       title: 'Hapus Banyak Catatan Belajar',
-      message: `Apakah Anda yakin ingin menghapus ${selectedNoteIds.length} catatan belajar yang dipilih? Tindakan ini tidak dapat dibatalkan.`,
-      confirmLabel: `Ya, Hapus (${selectedNoteIds.length} Catatan)`,
+      message: `Apakah Anda yakin ingin menghapus ${idsToDelete.length} catatan belajar yang dipilih? Tindakan ini tidak dapat dibatalkan.`,
+      confirmLabel: `Ya, Hapus (${idsToDelete.length} Catatan)`,
       isDestructive: true,
-      onConfirm: () => {
-        const ok = deleteMultipleNotes(selectedNoteIds);
+      onConfirm: async () => {
+        const ok = await deleteMultipleNotes(idsToDelete);
         if (ok) {
-          if (selectedDetailNote && selectedNoteIds.includes(selectedDetailNote.id)) {
+          if (selectedDetailNote && idsToDelete.includes(selectedDetailNote.id)) {
             setSelectedDetailNote(null);
           }
           setSelectedNoteIds([]);
+          setIsSelectionMode(false);
         }
       },
     });
@@ -151,9 +172,9 @@ export const NotesPage: React.FC = () => {
       message: `Apakah Anda yakin ingin menghapus catatan "${note.title}"?`,
       confirmLabel: 'Hapus Catatan',
       isDestructive: true,
-      onConfirm: () => {
-        deleteNote(note.id);
-        if (selectedDetailNote?.id === note.id) {
+      onConfirm: async () => {
+        const ok = await deleteNote(note.id);
+        if (ok && selectedDetailNote?.id === note.id) {
           setSelectedDetailNote(null);
         }
       },
@@ -220,6 +241,12 @@ export const NotesPage: React.FC = () => {
     });
 
   const totalPages = Math.ceil(filteredNotes.length / pageSize) || 1;
+  React.useEffect(() => {
+    if (currentPage > totalPages) {
+      setCurrentPage(totalPages);
+    }
+  }, [currentPage, totalPages]);
+
   const paginatedNotes = filteredNotes.slice(
     (currentPage - 1) * pageSize,
     currentPage * pageSize
@@ -256,9 +283,34 @@ export const NotesPage: React.FC = () => {
           </p>
         </div>
 
-        <div className="flex items-center gap-2.5 self-start sm:self-auto">
+        <div className="flex flex-wrap items-center gap-2.5 self-start sm:self-auto">
+          {/* Button Multidelete */}
+          <button
+            type="button"
+            onClick={isSelectionMode ? handleExitSelectionMode : handleEnterSelectionMode}
+            aria-pressed={isSelectionMode}
+            className={`px-4 py-2.5 rounded-2xl font-bold text-xs flex items-center gap-2 transition-all cursor-pointer shadow-2xs active:scale-95 ${
+              isSelectionMode
+                ? 'bg-[#29212A] hover:bg-[#181115] text-white border border-[#29212A]'
+                : 'bg-white dark:bg-[#251A20] text-[#970747] dark:text-[#E2568D] border border-[#970747]/40 hover:bg-[#F7E5ED] dark:hover:bg-[#321C28]'
+            }`}
+          >
+            {isSelectionMode ? (
+              <>
+                <X className="w-4 h-4" />
+                <span>Batal Multidelete</span>
+              </>
+            ) : (
+              <>
+                <CheckSquare className="w-4 h-4" />
+                <span>Multidelete</span>
+              </>
+            )}
+          </button>
+
           {/* Button Kelola Kategori */}
           <button
+            type="button"
             onClick={() => setIsCategoryManagerOpen(true)}
             className="px-4 py-2.5 rounded-2xl bg-[#F7E5ED] dark:bg-[#181115] text-[#29212A] dark:text-[#FCF6F9] border border-[#E9D8E0] dark:border-[#442E3B] hover:bg-[#F7E5ED] dark:hover:bg-[#321C28] font-bold text-xs flex items-center gap-2 transition-all cursor-pointer shadow-2xs"
           >
@@ -268,6 +320,7 @@ export const NotesPage: React.FC = () => {
 
           {/* Button Tambah Catatan */}
           <button
+            type="button"
             onClick={() => {
               setEditingNote(null);
               setIsNoteModalOpen(true);
@@ -343,39 +396,45 @@ export const NotesPage: React.FC = () => {
         </div>
       </div>
 
-      {/* Multidelete Action Bar for Notes */}
-      <MultideleteBar
-        selectedCount={selectedNoteIds.length}
-        totalSelectableCount={paginatedNotes.filter(canModifyNote).length}
-        allSelectableSelected={
-          paginatedNotes.filter(canModifyNote).length > 0 &&
-          paginatedNotes.filter(canModifyNote).every((n) => selectedNoteIds.includes(n.id))
-        }
-        onToggleSelectAll={() => handleSelectAllNotes(paginatedNotes)}
-        onClearSelection={() => setSelectedNoteIds([])}
-        onDeleteSelected={handleMultideleteNotes}
-        itemLabel="Catatan"
-        showSelectAllCheckbox
-      />
+      {/* Multidelete Action Bar for Notes (Visible when Selection Mode active) */}
+      {isSelectionMode && (
+        <MultideleteBar
+          selectedCount={selectedNoteIds.length}
+          totalSelectableCount={paginatedNotes.filter(canModifyNote).length}
+          allSelectableSelected={
+            paginatedNotes.filter(canModifyNote).length > 0 &&
+            paginatedNotes.filter(canModifyNote).every((n) => selectedNoteIds.includes(n.id))
+          }
+          onToggleSelectAll={() => handleSelectAllNotes(paginatedNotes)}
+          onClearSelection={() => setSelectedNoteIds([])}
+          onCancelMode={handleExitSelectionMode}
+          cancelLabel="Batal"
+          onDeleteSelected={handleMultideleteNotes}
+          itemLabel="Catatan"
+          showSelectAllCheckbox
+        />
+      )}
 
       {/* TABLE ROW VIEW FOR NOTES */}
       <div className="overflow-x-auto rounded-3xl border border-[#E9D8E0] dark:border-[#442E3B] bg-white dark:bg-[#251A20] shadow-2xs">
         <table className="w-full text-left text-xs">
           <thead className="bg-[#F7E5ED] dark:bg-[#181115] text-[#756A73] dark:text-[#C5B4BF] border-b border-[#E9D8E0] dark:border-[#442E3B] uppercase font-mono text-[10px]">
             <tr>
-              <th className="py-3.5 px-4 w-10 text-center">
-                <input
-                  type="checkbox"
-                  aria-label="Pilih Semua Catatan di Halaman Ini"
-                  disabled={paginatedNotes.filter(canModifyNote).length === 0}
-                  checked={
-                    paginatedNotes.filter(canModifyNote).length > 0 &&
-                    paginatedNotes.filter(canModifyNote).every((n) => selectedNoteIds.includes(n.id))
-                  }
-                  onChange={() => handleSelectAllNotes(paginatedNotes)}
-                  className="w-4 h-4 rounded text-[#970747] focus:ring-[#970747] border-[#E9D8E0] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
-                />
-              </th>
+              {isSelectionMode && (
+                <th className="py-3.5 px-4 w-10 text-center">
+                  <input
+                    type="checkbox"
+                    aria-label="Pilih Semua Catatan di Halaman Ini"
+                    disabled={paginatedNotes.filter(canModifyNote).length === 0}
+                    checked={
+                      paginatedNotes.filter(canModifyNote).length > 0 &&
+                      paginatedNotes.filter(canModifyNote).every((n) => selectedNoteIds.includes(n.id))
+                    }
+                    onChange={() => handleSelectAllNotes(paginatedNotes)}
+                    className="w-4 h-4 rounded text-[#970747] focus:ring-[#970747] border-[#E9D8E0] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                  />
+                </th>
+              )}
               <th className="py-3.5 px-5">Judul Catatan</th>
               <th className="py-3.5 px-5">Mata Pelajaran</th>
               <th className="py-3.5 px-5">Kategori</th>
@@ -386,7 +445,7 @@ export const NotesPage: React.FC = () => {
           <tbody className="divide-y divide-[#E9D8E0]/60 dark:divide-[#442E3B]">
             {paginatedNotes.length === 0 ? (
               <tr>
-                <td colSpan={6} className="py-12 text-center text-[#756A73] dark:text-[#C5B4BF]">
+                <td colSpan={isSelectionMode ? 6 : 5} className="py-12 text-center text-[#756A73] dark:text-[#C5B4BF]">
                   <BookOpen className="w-8 h-8 text-[#E9D8E0] dark:text-[#442E3B] mx-auto mb-2" />
                   <p className="font-bold text-[#29212A] dark:text-[#FCF6F9]">Belum ada catatan ditemukan</p>
                   <p className="text-xs text-[#756A73] dark:text-[#C5B4BF] mt-1">Coba sesuaikan kata kunci atau buat catatan baru.</p>
@@ -405,30 +464,40 @@ export const NotesPage: React.FC = () => {
               paginatedNotes.map((note) => {
                 const catColorStyle = getCategoryColorClass(note.colorTag);
                 const isSelected = selectedNoteIds.includes(note.id);
+                const isOwned = canModifyNote(note);
                 return (
                   <tr
                     key={note.id}
-                    onClick={() => setSelectedDetailNote(note)}
+                    onClick={() => {
+                      if (isSelectionMode) {
+                        handleToggleSelectNote(note.id);
+                      } else {
+                        setSelectedDetailNote(note);
+                      }
+                    }}
                     className={`cursor-pointer transition-colors group ${
                       isSelected
                         ? 'bg-[#F7E5ED]/80 dark:bg-[#321C28]/80'
                         : 'hover:bg-[#F7E5ED]/60 dark:hover:bg-[#321C28]'
                     }`}
                   >
-                    <td className="py-3.5 px-4 text-center" onClick={(e) => e.stopPropagation()}>
-                      <input
-                        type="checkbox"
-                        disabled={!canModifyNote(note)}
-                        checked={isSelected}
-                        onChange={() => handleToggleSelectNote(note.id)}
-                        className="w-4 h-4 rounded text-[#970747] focus:ring-[#970747] border-[#E9D8E0] cursor-pointer disabled:opacity-30 disabled:cursor-not-allowed"
-                        title={
-                          canModifyNote(note)
-                            ? 'Pilih catatan'
-                            : 'Catatan milik pengguna lain tidak dapat dihapus'
-                        }
-                      />
-                    </td>
+                    {isSelectionMode && (
+                      <td className="py-3.5 px-4 text-center" onClick={(e) => e.stopPropagation()}>
+                        <input
+                          type="checkbox"
+                          aria-label={`Pilih catatan ${note.title}`}
+                          disabled={!isOwned}
+                          checked={isSelected}
+                          onChange={() => handleToggleSelectNote(note.id)}
+                          className="w-4 h-4 rounded text-[#970747] focus:ring-[#970747] border-[#E9D8E0] cursor-pointer disabled:opacity-30 disabled:cursor-not-allowed"
+                          title={
+                            isOwned
+                              ? 'Pilih catatan'
+                              : 'Catatan milik pengguna lain tidak dapat dihapus'
+                          }
+                        />
+                      </td>
+                    )}
                     {/* Judul */}
                     <td className="py-3.5 px-5 font-bold text-[#29212A] dark:text-[#FCF6F9]">
                       <div className="flex items-center gap-2.5">

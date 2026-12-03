@@ -7,6 +7,8 @@ interface MultideleteBarProps {
   allSelectableSelected?: boolean;
   onToggleSelectAll?: () => void;
   onClearSelection: () => void;
+  onCancelMode?: () => void;
+  cancelLabel?: string;
   onDeleteSelected: () => void;
   itemLabel: string; // e.g., "Tugas", "Siswa", "Guru", "Akun", "Catatan", "Nilai", "Jadwal"
   showSelectAllCheckbox?: boolean;
@@ -19,6 +21,8 @@ export const MultideleteBar: React.FC<MultideleteBarProps> = ({
   allSelectableSelected = false,
   onToggleSelectAll,
   onClearSelection,
+  onCancelMode,
+  cancelLabel = 'Batal',
   onDeleteSelected,
   itemLabel,
   showSelectAllCheckbox = false,
@@ -69,15 +73,30 @@ export const MultideleteBar: React.FC<MultideleteBarProps> = ({
       </div>
 
       <div className="flex items-center gap-2">
-        {hasSelection && (
+        {onCancelMode ? (
           <button
             type="button"
-            onClick={onClearSelection}
-            className="px-3 py-1.5 rounded-xl bg-white/20 hover:bg-white/30 text-white text-xs font-semibold flex items-center gap-1 cursor-pointer transition-colors"
+            onClick={onCancelMode}
+            className={`px-3 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1 cursor-pointer transition-colors ${
+              hasSelection
+                ? 'bg-white/20 hover:bg-white/30 text-white'
+                : 'bg-[#F7E5ED] dark:bg-[#181115] hover:bg-[#E9D8E0] dark:hover:bg-[#321C28] text-[#29212A] dark:text-[#FCF6F9] border border-[#E9D8E0] dark:border-[#442E3B]'
+            }`}
           >
             <X className="w-3.5 h-3.5" />
-            <span>Batal Pilihan</span>
+            <span>{cancelLabel}</span>
           </button>
+        ) : (
+          hasSelection && (
+            <button
+              type="button"
+              onClick={onClearSelection}
+              className="px-3 py-1.5 rounded-xl bg-white/20 hover:bg-white/30 text-white text-xs font-semibold flex items-center gap-1 cursor-pointer transition-colors"
+            >
+              <X className="w-3.5 h-3.5" />
+              <span>Batal Pilihan</span>
+            </button>
+          )
         )}
 
         <button

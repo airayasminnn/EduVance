@@ -64,6 +64,11 @@ import {
   gradeSubmissionApi,
   deleteSubmissionApi,
   fetchSubmissionFileBlobApi,
+  fetchNotesApi,
+  createNoteApi,
+  updateNoteApi,
+  deleteNoteApi,
+  bulkDeleteNotesApi,
 } from '../utils/authUtils';
 
 const normalizeLegacySchoolText = (value?: string): string | undefined => {
@@ -156,13 +161,13 @@ interface SchoolHubContextType {
   updateCategory: (id: string, name: string, colorTag: string, description?: string) => void;
   deleteCategory: (id: string) => void;
 
-  // Notes CRUD
+  // Notes CRUD (Database-backed + RBAC protected)
   notes: Note[];
-  addNote: (note: Omit<Note, 'id' | 'createdAt' | 'updatedAt' | 'authorId' | 'authorName' | 'authorRole'>) => void;
-  updateNote: (id: string, note: Partial<Note>) => void;
-  deleteNote: (id: string) => boolean;
-  deleteMultipleNotes: (ids: string[]) => boolean;
-  togglePinNote: (id: string) => void;
+  addNote: (note: Omit<Note, 'id' | 'createdAt' | 'updatedAt' | 'authorId' | 'authorName' | 'authorRole'>) => Promise<boolean>;
+  updateNote: (id: string, note: Partial<Note>) => Promise<boolean>;
+  deleteNote: (id: string) => Promise<boolean>;
+  deleteMultipleNotes: (ids: string[]) => Promise<boolean>;
+  togglePinNote: (id: string) => Promise<void>;
 
   // Subjects Management (Admin)
   subjects: string[];
@@ -361,10 +366,18 @@ export const SchoolHubProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     return saved ? JSON.parse(saved) : initialCategories;
   });
 
-  // 8. Notes
+  // 8. Notes (Database-backed per-user + official notes)
   const [notes, setNotes] = useState<Note[]>(() => {
-    const saved = localStorage.getItem('schoolhub_notes_v2');
-    return saved ? JSON.parse(saved) : initialNotes;
+    try {
+      const saved = localStorage.getItem('schoolhub_notes_v2');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) return parsed;
+      }
+    } catch {
+      // ignore
+    }
+    return initialNotes;
   });
 
   // 9. Subjects
@@ -490,8 +503,14 @@ export const SchoolHubProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   }, [categories]);
 
   useEffect(() => {
-    localStorage.setItem('schoolhub_notes_v2', JSON.stringify(notes));
-  }, [notes]);
+    if (!isLoggedIn || !currentUser?.id) return;
+    try {
+      localStorage.setItem(`schoolhub_notes_cache_v3_${currentUser.id}`, JSON.stringify(notes));
+      localStorage.removeItem('schoolhub_notes_v2');
+    } catch {
+      // ignore
+    }
+  }, [notes, isLoggedIn, currentUser?.id]);
 
   useEffect(() => {
     localStorage.setItem('schoolhub_subjects_v2', JSON.stringify(subjects));
@@ -1036,6 +1055,7 @@ export const SchoolHubProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     setIsLoggedIn(false);
     setNotifications([]);
     setSubmissions([]);
+    setNotes(initialNotes);
     setSelectedTaskIdForDetail(null);
     localStorage.removeItem('schoolhub_auth_session_v2');
     showToast('Kamu telah berhasil keluar dari akun.', 'info');
@@ -1196,10 +1216,11 @@ export const SchoolHubProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     setTasksError(null);
 
     const token = authTokenRef.current;
-    const [tasksRes, notifsRes, subsRes] = await Promise.all([
+    const [tasksRes, notifsRes, subsRes, notesRes] = await Promise.all([
       fetchTasksApi(token),
       fetchNotificationsApi(token),
       fetchSubmissionsApi(token),
+      fetchNotesApi(token),
     ]);
 
     if (tasksRes.ok && tasksRes.tasks) {
@@ -1238,6 +1259,20 @@ export const SchoolHubProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       }
     }
 
+    if (notesRes.ok && notesRes.notes) {
+      setNotes(notesRes.notes);
+    } else if (notesRes.offlineFallback && currentUser?.id) {
+      try {
+        const cachedNotes = localStorage.getItem(`schoolhub_notes_cache_v3_${currentUser.id}`);
+        if (cachedNotes) {
+          const parsed = JSON.parse(cachedNotes);
+          if (Array.isArray(parsed)) setNotes(parsed);
+        }
+      } catch {
+        // ignore
+      }
+    }
+
     setIsTasksLoading(false);
   }, [isLoggedIn, currentUser?.id]);
 
@@ -1246,6 +1281,7 @@ export const SchoolHubProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     if (!isLoggedIn || !currentUser?.id) {
       setNotifications([]);
       setSubmissions([]);
+      setNotes(initialNotes);
       return;
     }
 
@@ -1255,6 +1291,11 @@ export const SchoolHubProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       setNotifications(cachedNotifs ? JSON.parse(cachedNotifs) : []);
       const cachedSubs = localStorage.getItem(`schoolhub_submissions_cache_v3_${currentUser.id}`);
       setSubmissions(cachedSubs ? JSON.parse(cachedSubs) : []);
+      const cachedNotes = localStorage.getItem(`schoolhub_notes_cache_v3_${currentUser.id}`);
+      if (cachedNotes) {
+        const parsedNotes = JSON.parse(cachedNotes);
+        if (Array.isArray(parsedNotes)) setNotes(parsedNotes);
+      }
     } catch {
       setNotifications([]);
       setSubmissions([]);
@@ -1625,7 +1666,22 @@ export const SchoolHubProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   };
 
   // ================= NOTES CRUD =================
-  const addNote = (noteData: Omit<Note, 'id' | 'createdAt' | 'updatedAt' | 'authorId' | 'authorName' | 'authorRole'>) => {
+  const addNote = async (
+    noteData: Omit<Note, 'id' | 'createdAt' | 'updatedAt' | 'authorId' | 'authorName' | 'authorRole'>
+  ): Promise<boolean> => {
+    const apiRes = await createNoteApi(authTokenRef.current, noteData);
+    if (!apiRes.offlineFallback) {
+      if (!apiRes.ok || !apiRes.note) {
+        showToast(apiRes.message || 'Gagal menyimpan catatan ke database.', 'error');
+        return false;
+      }
+      const createdNote = apiRes.note;
+      setNotes((prev) => [createdNote, ...prev.filter((n) => n.id !== createdNote.id)]);
+      logActivity(`Menulis catatan belajar baru "${createdNote.title}"`, 'note');
+      showToast(`Catatan "${createdNote.title}" berhasil disimpan!`, 'success');
+      return true;
+    }
+
     const newNote: Note = {
       ...noteData,
       id: `not_${Date.now()}`,
@@ -1638,9 +1694,30 @@ export const SchoolHubProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     setNotes((prev) => [newNote, ...prev]);
     logActivity(`Menulis catatan belajar baru "${newNote.title}"`, 'note');
     showToast(`Catatan "${newNote.title}" berhasil disimpan!`, 'success');
+    return true;
   };
 
-  const updateNote = (id: string, updatedFields: Partial<Note>) => {
+  const updateNote = async (id: string, updatedFields: Partial<Note>): Promise<boolean> => {
+    const target = notes.find((n) => n.id === id);
+    if (!target) return false;
+    if (currentUser.role !== 'admin' && target.authorId !== currentUser.id) {
+      showToast('Akses ditolak: Anda hanya dapat mengubah catatan yang Anda buat sendiri.', 'error');
+      return false;
+    }
+
+    const apiRes = await updateNoteApi(authTokenRef.current, id, updatedFields);
+    if (!apiRes.offlineFallback) {
+      if (!apiRes.ok || !apiRes.note) {
+        showToast(apiRes.message || 'Gagal memperbarui catatan di database.', 'error');
+        return false;
+      }
+      const updatedNote = apiRes.note;
+      setNotes((prev) => prev.map((n) => (n.id === id ? updatedNote : n)));
+      logActivity(`Memperbarui catatan "${updatedNote.title}"`, 'note');
+      showToast('Catatan berhasil diperbarui!', 'success');
+      return true;
+    }
+
     setNotes((prev) =>
       prev.map((note) =>
         note.id === id
@@ -1650,22 +1727,32 @@ export const SchoolHubProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     );
     logActivity(`Memperbarui catatan "${updatedFields.title || id}"`, 'note');
     showToast('Catatan berhasil diperbarui!', 'success');
+    return true;
   };
 
-  const deleteNote = (id: string): boolean => {
+  const deleteNote = async (id: string): Promise<boolean> => {
     const target = notes.find((n) => n.id === id);
     if (!target) return false;
     if (currentUser.role !== 'admin' && target.authorId !== currentUser.id) {
       showToast('Akses ditolak: Anda hanya dapat menghapus catatan yang Anda buat sendiri.', 'error');
       return false;
     }
+
+    const apiRes = await deleteNoteApi(authTokenRef.current, id);
+    if (!apiRes.offlineFallback) {
+      if (!apiRes.ok) {
+        showToast(apiRes.message || 'Gagal menghapus catatan dari database.', 'error');
+        return false;
+      }
+    }
+
     setNotes((prev) => prev.filter((n) => n.id !== id));
     logActivity(`Menghapus catatan "${target?.title || id}"`, 'note');
     showToast('Catatan telah dihapus.', 'info');
     return true;
   };
 
-  const deleteMultipleNotes = (ids: string[]): boolean => {
+  const deleteMultipleNotes = async (ids: string[]): Promise<boolean> => {
     if (!ids || ids.length === 0) return false;
     const idSet = new Set(ids);
     const deletable = notes.filter((n) => {
@@ -1679,24 +1766,53 @@ export const SchoolHubProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       return false;
     }
 
-    const deletableIds = new Set(deletable.map((n) => n.id));
+    const targetIds = deletable.map((n) => n.id);
+    const apiRes = await bulkDeleteNotesApi(authTokenRef.current, targetIds);
+
+    if (!apiRes.offlineFallback) {
+      if (!apiRes.ok || !apiRes.deletedIds || apiRes.deletedIds.length === 0) {
+        showToast(apiRes.message || 'Gagal menghapus catatan terpilih dari database.', 'error');
+        return false;
+      }
+      const deletedIdsSet = new Set(apiRes.deletedIds);
+      setNotes((prev) => prev.filter((n) => !deletedIdsSet.has(n.id)));
+      logActivity(`Menghapus massal ${apiRes.deletedIds.length} catatan belajar`, 'note');
+      showToast(
+        apiRes.message || `Berhasil menghapus ${apiRes.deletedIds.length} catatan belajar.`,
+        'success'
+      );
+      return true;
+    }
+
+    const deletableIds = new Set(targetIds);
     setNotes((prev) => prev.filter((n) => !deletableIds.has(n.id)));
     logActivity(`Menghapus massal ${deletable.length} catatan belajar`, 'note');
     showToast(`Berhasil menghapus ${deletable.length} catatan.`, 'success');
     return true;
   };
 
-  const togglePinNote = (id: string) => {
-    setNotes((prev) =>
-      prev.map((note) => {
-        if (note.id === id) {
-          const nextPin = !note.isPinned;
-          showToast(nextPin ? 'Catatan disematkan ke atas 📌' : 'Sematkan catatan dilepas', 'info');
-          return { ...note, isPinned: nextPin };
+  const togglePinNote = async (id: string): Promise<void> => {
+    const target = notes.find((n) => n.id === id);
+    if (!target) return;
+    const nextPin = !target.isPinned;
+
+    if (currentUser.role === 'admin' || target.authorId === currentUser.id) {
+      const apiRes = await updateNoteApi(authTokenRef.current, id, { isPinned: nextPin });
+      if (!apiRes.offlineFallback) {
+        if (!apiRes.ok || !apiRes.note) {
+          showToast(apiRes.message || 'Gagal mengubah status sematkan catatan.', 'error');
+          return;
         }
-        return note;
-      })
+        setNotes((prev) => prev.map((n) => (n.id === id ? apiRes.note! : n)));
+        showToast(nextPin ? 'Catatan disematkan ke atas 📌' : 'Sematkan catatan dilepas', 'info');
+        return;
+      }
+    }
+
+    setNotes((prev) =>
+      prev.map((note) => (note.id === id ? { ...note, isPinned: nextPin } : note))
     );
+    showToast(nextPin ? 'Catatan disematkan ke atas 📌' : 'Sematkan catatan dilepas', 'info');
   };
 
   // ================= SUBJECTS CRUD (ADMIN) =================

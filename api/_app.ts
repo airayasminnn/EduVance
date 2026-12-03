@@ -269,12 +269,29 @@ interface StoredSubmission {
   gradedAt?: string;
 }
 
+interface StoredNote {
+  id: string;
+  title: string;
+  content: string;
+  subject: string;
+  categoryId: string;
+  categoryName: string;
+  isPinned: boolean;
+  createdAt: string;
+  updatedAt: string;
+  colorTag: string;
+  authorId: string;
+  authorName: string;
+  authorRole: UserRole;
+}
+
 interface DatabaseSchema {
   users: StoredUser[];
   schedules: StoredSchedule[];
   tasks: StoredTask[];
   notifications: StoredNotification[];
   submissions: StoredSubmission[];
+  notes: StoredNote[];
 }
 
 // Pre-hashed initial seed for existing primary Admin account (usr_admin_001) without plaintext password literal
@@ -492,6 +509,100 @@ const defaultSeedSchedules: StoredSchedule[] = [
   },
 ];
 
+const defaultSeedNotes: StoredNote[] = [
+  {
+    id: 'not_01',
+    title: 'Ringkasan Sintaks SQL JOIN & Subquery',
+    subject: 'Basis Data',
+    categoryId: 'cat_02',
+    categoryName: 'Praktikum & Lab Coding',
+    content: `Jenis-jenis JOIN penting di PostgreSQL & MySQL:
+1. INNER JOIN: Mengambil baris yang cocok di kedua tabel.
+2. LEFT JOIN: Mengambil semua baris tabel kiri + yang cocok di kanan.
+3. RIGHT JOIN: Mengambil semua baris tabel kanan.
+4. FULL OUTER JOIN: Gabungan baris kiri dan kanan.
+
+Tips Query:
+Gunakan index pada kolom Foreign Key untuk mempercepat query JOIN dengan data > 10.000 baris. Selalu gunakan alias tabel (e.g. SELECT u.name, t.title FROM users u JOIN tasks t ON u.id = t.user_id).`,
+    isPinned: true,
+    createdAt: '2026-08-10T08:00:00.000Z',
+    updatedAt: '2026-08-12T08:00:00.000Z',
+    colorTag: 'blue',
+    authorId: 'usr_admin_001',
+    authorName: 'Materi Resmi Sekolah',
+    authorRole: 'admin',
+  },
+  {
+    id: 'not_02',
+    title: 'Rumus Cepat Matriks 2x2 & Sifat Determinan',
+    subject: 'Matematika Terapan',
+    categoryId: 'cat_03',
+    categoryName: 'Rumus & Kaidah Cepat',
+    content: `Determinan Matriks A = [[a, b], [c, d]]:
+det(A) = (a * d) - (b * c)
+
+Invers Matriks A^(-1):
+(1 / det(A)) * [[d, -b], [-c, a]]
+Syarat matriks memiliki invers: det(A) != 0 (Matriks non-singular).
+
+Sifat Determinan:
+- det(A * B) = det(A) * det(B)
+- det(A^T) = det(A)
+- det(A^(-1)) = 1 / det(A)`,
+    isPinned: true,
+    createdAt: '2026-08-09T08:00:00.000Z',
+    updatedAt: '2026-08-11T08:00:00.000Z',
+    colorTag: 'emerald',
+    authorId: 'usr_admin_001',
+    authorName: 'Materi Resmi Sekolah',
+    authorRole: 'admin',
+  },
+  {
+    id: 'not_03',
+    title: 'Daftar Kosakata Formal Technical Interview (English)',
+    subject: 'Bahasa Inggris',
+    categoryId: 'cat_01',
+    categoryName: 'Ringkasan Ujian',
+    content: `Kata Kunci Utama:
+- "Collaborate effectively in cross-functional teams"
+- "Proficient in developing responsive single-page web applications"
+- "Troubleshoot and debug production-level codebase"
+- "Continuous improvement and eager to learn modern frameworks"
+
+Contoh Jawaban:
+"I pride myself on writing clean, modular code following SOLID principles. In my vocational projects, I designed normalized databases and developed RESTful APIs."`,
+    isPinned: false,
+    createdAt: '2026-08-08T08:00:00.000Z',
+    updatedAt: '2026-08-10T08:00:00.000Z',
+    colorTag: 'purple',
+    authorId: 'usr_admin_001',
+    authorName: 'Materi Resmi Sekolah',
+    authorRole: 'admin',
+  },
+  {
+    id: 'not_04',
+    title: 'Aturan Validasi REST API HTTP Status Codes',
+    subject: 'Pemrograman Web',
+    categoryId: 'cat_02',
+    categoryName: 'Praktikum & Lab Coding',
+    content: `Status code yang wajib digunakan:
+- 200 OK: Request sukses mengambil atau memperbarui data.
+- 201 Created: Resource baru berhasil dibuat (e.g. POST /api/tasks).
+- 400 Bad Request: Input data dari siswa tidak valid / ada kolom kosong.
+- 401 Unauthorized: Pengguna belum login atau token JWT expired.
+- 403 Forbidden: Siswa mencoba mengakses menu admin/guru tanpa izin.
+- 404 Not Found: Data yang dicari tidak ada di database.
+- 500 Internal Server Error: Bug atau kendala server / database mati.`,
+    isPinned: false,
+    createdAt: '2026-08-07T08:00:00.000Z',
+    updatedAt: '2026-08-09T08:00:00.000Z',
+    colorTag: 'blue',
+    authorId: 'usr_admin_001',
+    authorName: 'Materi Resmi Sekolah',
+    authorRole: 'admin',
+  },
+];
+
 const ensureDbInitialized = (): DatabaseSchema => {
   const initialData: DatabaseSchema = {
     users: [defaultSeedAdmin],
@@ -499,6 +610,7 @@ const ensureDbInitialized = (): DatabaseSchema => {
     tasks: [],
     notifications: [],
     submissions: [],
+    notes: [...defaultSeedNotes],
   };
 
   try {
@@ -519,7 +631,8 @@ const ensureDbInitialized = (): DatabaseSchema => {
     const tasks = Array.isArray(parsed.tasks) ? parsed.tasks : [];
     const notifications = Array.isArray(parsed.notifications) ? parsed.notifications : [];
     const submissions = Array.isArray(parsed.submissions) ? parsed.submissions : [];
-    return { users, schedules, tasks, notifications, submissions };
+    const notes = Array.isArray(parsed.notes) ? parsed.notes : [...defaultSeedNotes];
+    return { users, schedules, tasks, notifications, submissions, notes };
   } catch (err) {
     console.warn('[ensureDbInitialized] Using in-memory seed fallback:', err);
     return initialData;
@@ -682,6 +795,11 @@ const ensureRemoteDbLoaded = async (force = false): Promise<void> => {
         tasks: Array.isArray(remote.tasks) ? remote.tasks : [],
         notifications: Array.isArray(remote.notifications) ? remote.notifications : [],
         submissions: Array.isArray(remote.submissions) ? remote.submissions : [],
+        notes: Array.isArray(remote.notes)
+          ? remote.notes
+          : Array.isArray(dbState.notes)
+          ? dbState.notes
+          : [...defaultSeedNotes],
       };
       persistLocalDiskDb();
     } else if (Array.isArray(rows) && rows.length === 0) {
@@ -2783,6 +2901,245 @@ app.delete('/api/submissions/:id', requireAuth, async (req: AuthenticatedRequest
   }
 
   res.json({ success: true, submissionId: target.id, message: 'Pengumpulan tugas berhasil dihapus.' });
+});
+
+// =========================================================
+// NOTES (CATATAN BELAJAR) API (Persistent + RBAC Protected)
+// =========================================================
+const canUserModifyNote = (user: StoredUser, note: StoredNote): boolean => {
+  return user.role === 'admin' || note.authorId === user.id;
+};
+
+app.get('/api/notes', requireAuth, (req: AuthenticatedRequest, res: Response): void => {
+  try {
+    const user = req.authUser!;
+    const visibleNotes =
+      user.role === 'admin'
+        ? dbState.notes
+        : dbState.notes.filter((n) => n.authorId === user.id || n.authorRole === 'admin');
+
+    const sorted = [...visibleNotes].sort((a, b) => {
+      if (a.isPinned && !b.isPinned) return -1;
+      if (!a.isPinned && b.isPinned) return 1;
+      return new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime();
+    });
+
+    res.json({ success: true, notes: sorted });
+  } catch (err) {
+    console.error('[GET /api/notes] Error:', err);
+    res.status(500).json({ success: false, message: 'Gagal memuat daftar catatan belajar dari database.' });
+  }
+});
+
+app.post('/api/notes', requireAuth, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+  try {
+    const user = req.authUser!;
+    const { title, content, subject, categoryId, categoryName, colorTag, isPinned } = req.body || {};
+
+    if (typeof title !== 'string' || !title.trim()) {
+      res.status(400).json({ success: false, message: 'Judul catatan wajib diisi.' });
+      return;
+    }
+    if (typeof content !== 'string' || !content.trim()) {
+      res.status(400).json({ success: false, message: 'Isi catatan wajib diisi.' });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    const newNote: StoredNote = {
+      id: `not_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+      title: title.trim(),
+      content: content.trim(),
+      subject: typeof subject === 'string' && subject.trim() ? subject.trim() : 'Umum',
+      categoryId: typeof categoryId === 'string' && categoryId.trim() ? categoryId.trim() : 'cat_general',
+      categoryName: typeof categoryName === 'string' && categoryName.trim() ? categoryName.trim() : 'Catatan Pelajaran',
+      colorTag: typeof colorTag === 'string' && colorTag.trim() ? colorTag.trim() : 'amber',
+      isPinned: Boolean(isPinned),
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      authorId: user.id,
+      authorName: user.name,
+      authorRole: user.role,
+    };
+
+    const previousNotes = [...dbState.notes];
+    dbState.notes.unshift(newNote);
+    try {
+      await persistDbAsync();
+    } catch (persistErr) {
+      dbState.notes = previousNotes;
+      persistLocalDiskDb();
+      throw persistErr;
+    }
+
+    res.status(201).json({
+      success: true,
+      note: newNote,
+      message: `Catatan "${newNote.title}" berhasil disimpan.`,
+    });
+  } catch (err) {
+    console.error('[POST /api/notes] Failed:', err);
+    res.status(500).json({ success: false, message: 'Gagal menyimpan catatan ke database.' });
+  }
+});
+
+app.put('/api/notes/:id', requireAuth, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+  try {
+    const user = req.authUser!;
+    const noteIndex = dbState.notes.findIndex((n) => n.id === req.params.id);
+    if (noteIndex === -1) {
+      res.status(404).json({ success: false, message: 'Catatan tidak ditemukan.' });
+      return;
+    }
+
+    const target = dbState.notes[noteIndex];
+    if (!canUserModifyNote(user, target)) {
+      res.status(403).json({
+        success: false,
+        message: 'Akses ditolak: Anda hanya dapat mengubah catatan yang Anda buat sendiri.',
+      });
+      return;
+    }
+
+    const { title, content, subject, categoryId, categoryName, colorTag, isPinned } = req.body || {};
+    const updatedNote: StoredNote = {
+      ...target,
+      title: typeof title === 'string' && title.trim() ? title.trim() : target.title,
+      content: typeof content === 'string' && content.trim() ? content.trim() : target.content,
+      subject: typeof subject === 'string' && subject.trim() ? subject.trim() : target.subject,
+      categoryId: typeof categoryId === 'string' && categoryId.trim() ? categoryId.trim() : target.categoryId,
+      categoryName: typeof categoryName === 'string' && categoryName.trim() ? categoryName.trim() : target.categoryName,
+      colorTag: typeof colorTag === 'string' && colorTag.trim() ? colorTag.trim() : target.colorTag,
+      isPinned: typeof isPinned === 'boolean' ? isPinned : target.isPinned,
+      updatedAt: new Date().toISOString(),
+    };
+
+    const previousNotes = [...dbState.notes];
+    dbState.notes[noteIndex] = updatedNote;
+    try {
+      await persistDbAsync();
+    } catch (persistErr) {
+      dbState.notes = previousNotes;
+      persistLocalDiskDb();
+      throw persistErr;
+    }
+
+    res.json({
+      success: true,
+      note: updatedNote,
+      message: 'Catatan berhasil diperbarui.',
+    });
+  } catch (err) {
+    console.error('[PUT /api/notes/:id] Failed:', err);
+    res.status(500).json({ success: false, message: 'Gagal memperbarui catatan di database.' });
+  }
+});
+
+app.delete('/api/notes/:id', requireAuth, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+  try {
+    const user = req.authUser!;
+    const idx = dbState.notes.findIndex((n) => n.id === req.params.id);
+    if (idx === -1) {
+      res.status(404).json({ success: false, message: 'Catatan tidak ditemukan.' });
+      return;
+    }
+
+    const target = dbState.notes[idx];
+    if (!canUserModifyNote(user, target)) {
+      res.status(403).json({
+        success: false,
+        message: 'Akses ditolak: Anda hanya dapat menghapus catatan yang Anda buat sendiri.',
+      });
+      return;
+    }
+
+    const previousNotes = [...dbState.notes];
+    dbState.notes.splice(idx, 1);
+    try {
+      await persistDbAsync();
+    } catch (persistErr) {
+      dbState.notes = previousNotes;
+      persistLocalDiskDb();
+      throw persistErr;
+    }
+
+    res.json({
+      success: true,
+      noteId: target.id,
+      message: `Catatan "${target.title}" berhasil dihapus.`,
+    });
+  } catch (err) {
+    console.error('[DELETE /api/notes/:id] Failed:', err);
+    res.status(500).json({ success: false, message: 'Gagal menghapus catatan dari database.' });
+  }
+});
+
+app.post('/api/notes/bulk-delete', requireAuth, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+  try {
+    const user = req.authUser!;
+    const { ids } = req.body || {};
+    if (!Array.isArray(ids) || ids.length === 0) {
+      res.status(400).json({ success: false, message: 'Daftar ID catatan yang dipilih wajib diisi.' });
+      return;
+    }
+
+    const requestedIds = Array.from(
+      new Set(ids.filter((id: unknown): id is string => typeof id === 'string' && id.trim().length > 0))
+    );
+    if (requestedIds.length === 0) {
+      res.status(400).json({ success: false, message: 'Tidak ada ID catatan yang valid untuk dihapus.' });
+      return;
+    }
+
+    const requestedSet = new Set(requestedIds);
+    const matchingNotes = dbState.notes.filter((n) => requestedSet.has(n.id));
+    if (matchingNotes.length === 0) {
+      res.status(404).json({ success: false, message: 'Catatan yang dipilih tidak ditemukan di database.' });
+      return;
+    }
+
+    const authorizedIds = matchingNotes
+      .filter((n) => canUserModifyNote(user, n))
+      .map((n) => n.id);
+
+    if (authorizedIds.length === 0) {
+      res.status(403).json({
+        success: false,
+        message: 'Akses ditolak: Anda hanya dapat menghapus catatan yang Anda buat sendiri.',
+      });
+      return;
+    }
+
+    const deleteSet = new Set(authorizedIds);
+    const previousNotes = [...dbState.notes];
+    dbState.notes = dbState.notes.filter((n) => !deleteSet.has(n.id));
+
+    try {
+      await persistDbAsync();
+    } catch (persistErr) {
+      dbState.notes = previousNotes;
+      persistLocalDiskDb();
+      throw persistErr;
+    }
+
+    const skippedCount = matchingNotes.length - authorizedIds.length;
+    res.json({
+      success: true,
+      deletedIds: authorizedIds,
+      deletedCount: authorizedIds.length,
+      skippedUnauthorizedCount: skippedCount,
+      message:
+        skippedCount > 0
+          ? `Berhasil menghapus ${authorizedIds.length} catatan milik Anda (${skippedCount} catatan milik pengguna lain dilewati).`
+          : `Berhasil menghapus ${authorizedIds.length} catatan belajar.`,
+    });
+  } catch (err) {
+    console.error('[POST /api/notes/bulk-delete] Failed:', err);
+    res.status(500).json({
+      success: false,
+      message: 'Terjadi kesalahan saat menghapus catatan dari database. Silakan coba kembali.',
+    });
+  }
 });
 
 // =========================================================

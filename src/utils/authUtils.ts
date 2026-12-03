@@ -3,7 +3,7 @@
  * SchoolHub - SMKN 46 Jakarta (@smkn46jkt.sch.id)
  */
 
-import { DayOfWeek, NotificationItem, ScheduleItem, Task, TaskSubmission, UserProfile, UserRole } from '../types';
+import { DayOfWeek, Note, NotificationItem, ScheduleItem, Task, TaskSubmission, UserProfile, UserRole } from '../types';
 
 export const SCHOOL_NAME = 'SMKN 46 Jakarta';
 export const SCHOOL_DOMAIN = 'smkn46jkt.sch.id';
@@ -1224,6 +1224,133 @@ export const deleteSubmissionApi = async (
     };
   } catch {
     return { ok: false, offlineFallback: true, message: 'Gagal terhubung ke server saat menghapus pengumpulan.' };
+  }
+};
+
+// =========================================================
+// NOTES (CATATAN BELAJAR) API CLIENT
+// =========================================================
+export const fetchNotesApi = async (
+  token: string | null
+): Promise<{ ok: boolean; status?: number; offlineFallback?: boolean; notes?: Note[]; message?: string }> => {
+  try {
+    const { res } = await fetchApiWithFallback('/api/notes', {
+      credentials: 'include',
+      headers: buildApiHeaders(token),
+    });
+    const data = await safeParseJson(res);
+    return {
+      ok: res.ok && Boolean(data.success),
+      status: res.status,
+      notes: Array.isArray(data.notes) ? data.notes : undefined,
+      message: data.message,
+    };
+  } catch {
+    return { ok: false, offlineFallback: true, message: 'Gagal memuat catatan belajar dari server.' };
+  }
+};
+
+export const createNoteApi = async (
+  token: string | null,
+  payload: Omit<Note, 'id' | 'createdAt' | 'updatedAt' | 'authorId' | 'authorName' | 'authorRole'>
+): Promise<{ ok: boolean; status?: number; offlineFallback?: boolean; note?: Note; message?: string }> => {
+  try {
+    const { res } = await fetchApiWithFallback('/api/notes', {
+      method: 'POST',
+      credentials: 'include',
+      headers: buildApiHeaders(token, true),
+      body: JSON.stringify(payload),
+    });
+    const data = await safeParseJson(res);
+    return {
+      ok: res.ok && Boolean(data.success),
+      status: res.status,
+      note: data.note,
+      message: data.message,
+    };
+  } catch {
+    return { ok: false, offlineFallback: true, message: 'Tidak dapat menghubungi server saat menyimpan catatan.' };
+  }
+};
+
+export const updateNoteApi = async (
+  token: string | null,
+  id: string,
+  payload: Partial<Note>
+): Promise<{ ok: boolean; status?: number; offlineFallback?: boolean; note?: Note; message?: string }> => {
+  try {
+    const { res } = await fetchApiWithFallback(`/api/notes/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      credentials: 'include',
+      headers: buildApiHeaders(token, true),
+      body: JSON.stringify(payload),
+    });
+    const data = await safeParseJson(res);
+    return {
+      ok: res.ok && Boolean(data.success),
+      status: res.status,
+      note: data.note,
+      message: data.message,
+    };
+  } catch {
+    return { ok: false, offlineFallback: true, message: 'Tidak dapat menghubungi server saat memperbarui catatan.' };
+  }
+};
+
+export const deleteNoteApi = async (
+  token: string | null,
+  id: string
+): Promise<{ ok: boolean; status?: number; offlineFallback?: boolean; message?: string }> => {
+  try {
+    const { res } = await fetchApiWithFallback(`/api/notes/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      credentials: 'include',
+      headers: buildApiHeaders(token),
+    });
+    const data = await safeParseJson(res);
+    return {
+      ok: res.ok && Boolean(data.success),
+      status: res.status,
+      message: data.message,
+    };
+  } catch {
+    return { ok: false, offlineFallback: true, message: 'Gagal menghubungi server saat menghapus catatan.' };
+  }
+};
+
+export const bulkDeleteNotesApi = async (
+  token: string | null,
+  ids: string[]
+): Promise<{
+  ok: boolean;
+  status?: number;
+  offlineFallback?: boolean;
+  deletedIds?: string[];
+  skippedUnauthorizedCount?: number;
+  message?: string;
+}> => {
+  try {
+    const { res } = await fetchApiWithFallback('/api/notes/bulk-delete', {
+      method: 'POST',
+      credentials: 'include',
+      headers: buildApiHeaders(token, true),
+      body: JSON.stringify({ ids }),
+    });
+    const data = await safeParseJson(res);
+    return {
+      ok: res.ok && Boolean(data.success),
+      status: res.status,
+      deletedIds: Array.isArray(data.deletedIds) ? data.deletedIds : undefined,
+      skippedUnauthorizedCount:
+        typeof data.skippedUnauthorizedCount === 'number' ? data.skippedUnauthorizedCount : undefined,
+      message: data.message || (!res.ok ? `Gagal menghapus catatan (HTTP ${res.status}).` : undefined),
+    };
+  } catch {
+    return {
+      ok: false,
+      offlineFallback: true,
+      message: 'Tidak dapat menghubungi server saat menghapus catatan belajar.',
+    };
   }
 };
 
