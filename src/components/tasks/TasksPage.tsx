@@ -25,6 +25,7 @@ import { Task, Priority, TaskStatus } from '../../types';
 import { TaskModal } from './TaskModal';
 import { TaskSubmissionModal } from './TaskSubmissionModal';
 import { Pagination } from '../common/Pagination';
+import { MultideleteBar } from '../common/MultideleteBar';
 
 export const TasksPage: React.FC = () => {
   const {
@@ -63,6 +64,8 @@ export const TasksPage: React.FC = () => {
   };
 
   const handleToggleSelectTask = (id: string) => {
+    const task = tasks.find((t) => t.id === id);
+    if (!task || !canModifyTask(task)) return;
     setSelectedTaskIds((prev) =>
       prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
     );
@@ -75,7 +78,8 @@ export const TasksPage: React.FC = () => {
 
   const handleSelectAllTasksOnPage = (pageTasks: Task[]) => {
     const selectable = pageTasks.filter(canModifyTask).map((t) => t.id);
-    const allSelected = selectable.length > 0 && selectable.every((id) => selectedTaskIds.includes(id));
+    if (selectable.length === 0) return;
+    const allSelected = selectable.every((id) => selectedTaskIds.includes(id));
     if (allSelected) {
       setSelectedTaskIds((prev) => prev.filter((id) => !selectable.includes(id)));
     } else {
@@ -91,11 +95,21 @@ export const TasksPage: React.FC = () => {
       confirmLabel: `Ya, Hapus (${selectedTaskIds.length} Tugas)`,
       isDestructive: true,
       onConfirm: async () => {
-        await deleteMultipleTasks(selectedTaskIds);
-        setSelectedTaskIds([]);
+        const ok = await deleteMultipleTasks(selectedTaskIds);
+        if (ok) {
+          setSelectedTaskIds([]);
+        }
       },
     });
   };
+
+  useEffect(() => {
+    const validOwnedIds = new Set(tasks.filter(canModifyTask).map((t) => t.id));
+    setSelectedTaskIds((prev) => {
+      const next = prev.filter((id) => validOwnedIds.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [tasks, currentUser.id, currentUser.role]);
 
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingTask, setEditingTask] = useState<Task | null>(null);
@@ -421,49 +435,28 @@ export const TasksPage: React.FC = () => {
       </div>
 
       {/* Multidelete Action Bar for Guru & Admin */}
-      {canManageTasks && selectedTaskIds.length > 0 && (
-        <div className="p-3.5 rounded-2xl bg-[#970747] text-white flex items-center justify-between shadow-md animate-in slide-in-from-top-2">
-          <span className="text-xs font-bold">
-            {selectedTaskIds.length} Tugas terpilih
-          </span>
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => setSelectedTaskIds([])}
-              className="px-3 py-1.5 rounded-xl bg-white/20 hover:bg-white/30 text-white text-xs font-semibold cursor-pointer transition-colors"
-            >
-              Batal Pilihan
-            </button>
-            <button
-              type="button"
-              onClick={handleMultideleteTasks}
-              className="px-4 py-1.5 rounded-xl bg-white text-[#970747] hover:bg-[#F7E5ED] text-xs font-bold flex items-center gap-1.5 shadow-xs cursor-pointer transition-all active:scale-95"
-            >
-              <Trash2 className="w-3.5 h-3.5 text-[#970747]" />
-              <span>Hapus yang Dipilih</span>
-            </button>
-          </div>
-        </div>
-      )}
-
-      {/* Select All on Page helper for Guru / Admin */}
-      {canManageTasks && paginatedTasks.length > 0 && (
-        <div className="flex items-center justify-between px-2 pt-1">
-          <label className="flex items-center gap-2 text-xs font-semibold text-[#756A73] dark:text-[#C5B4BF] cursor-pointer select-none">
-            <input
-              type="checkbox"
-              checked={
-                paginatedTasks.length > 0 &&
-                paginatedTasks.every((t) => selectedTaskIds.includes(t.id))
-              }
-              onChange={() => handleSelectAllTasksOnPage(paginatedTasks)}
-              className="w-4 h-4 rounded text-[#970747] focus:ring-[#970747] border-[#E9D8E0] cursor-pointer"
-            />
-            <span>Pilih Semua Tugas pada Halaman Ini</span>
-          </label>
-          <span className="text-xs text-[#756A73] dark:text-[#C5B4BF]">
-            Halaman {currentPage} dari {totalPages}
-          </span>
+      {canManageTasks && (
+        <div className="space-y-2">
+          <MultideleteBar
+            selectedCount={selectedTaskIds.length}
+            totalSelectableCount={paginatedTasks.filter(canModifyTask).length}
+            allSelectableSelected={
+              paginatedTasks.filter(canModifyTask).length > 0 &&
+              paginatedTasks.filter(canModifyTask).every((t) => selectedTaskIds.includes(t.id))
+            }
+            onToggleSelectAll={() => handleSelectAllTasksOnPage(paginatedTasks)}
+            onClearSelection={() => setSelectedTaskIds([])}
+            onDeleteSelected={handleMultideleteTasks}
+            itemLabel="Tugas"
+            showSelectAllCheckbox
+          />
+          {paginatedTasks.length > 0 && (
+            <div className="flex items-center justify-end px-2">
+              <span className="text-xs text-[#756A73] dark:text-[#C5B4BF]">
+                Halaman {currentPage} dari {totalPages}
+              </span>
+            </div>
+          )}
         </div>
       )}
 
@@ -630,12 +623,12 @@ export const TasksPage: React.FC = () => {
                     <button
                       type="button"
                       onClick={() => setViewingDetailTask(task)}
-                      className="px-3 py-1.5 rounded-xl bg-[#F7E5ED] hover:bg-[#E9D8E0] text-[#970747] dark:bg-[#351C29] dark:text-[#E2568D] font-bold text-xs flex items-center gap-1.5 transition-colors cursor-pointer"
-                      title="Lihat Pengumpulan Siswa"
+                      className="px-3 py-1.5 rounded-xl bg-[#970747] hover:bg-[#7D063B] text-white font-bold text-xs flex items-center gap-1.5 transition-colors cursor-pointer shadow-xs"
+                      title="Lihat Tugas & Preview Pengumpulan Siswa"
                     >
-                      <Upload className="w-3.5 h-3.5" />
+                      <Eye className="w-3.5 h-3.5" />
                       <span>
-                        {submissions.filter((s) => s.taskId === task.id).length} Pengumpulan
+                        Lihat Tugas ({submissions.filter((s) => s.taskId === task.id).length})
                       </span>
                     </button>
                   )}

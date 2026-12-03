@@ -216,7 +216,13 @@ export interface AuthApiResult {
 
 const getRawApiBaseUrl = (): string => {
   const env = (import.meta as unknown as { env?: Record<string, string | undefined> }).env;
-  return (env?.VITE_API_URL || env?.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
+  const raw = (env?.VITE_API_URL || env?.VITE_API_BASE_URL || '')
+    .trim()
+    .replace(/^["']+|["']+$/g, '')
+    .trim()
+    .replace(/\/+$/, '');
+  if (!raw || raw === '""' || raw === "''") return '';
+  return raw;
 };
 
 export const API_BASE_URL = getRawApiBaseUrl();
@@ -224,6 +230,26 @@ export const API_BASE_URL = getRawApiBaseUrl();
 export const buildApiUrl = (endpoint: string): string => {
   const normalizedEndpoint = endpoint.startsWith('/') ? endpoint : `/${endpoint}`;
   if (!API_BASE_URL) return normalizedEndpoint;
+  if (typeof window !== 'undefined') {
+    if (isDeployedOrigin() && isLocalhostUrl(API_BASE_URL)) {
+      return normalizedEndpoint;
+    }
+    try {
+      const configuredOrigin = new URL(API_BASE_URL, window.location.origin).origin;
+      if (configuredOrigin === window.location.origin) {
+        const parsed = new URL(API_BASE_URL, window.location.origin);
+        const basePath = parsed.pathname.replace(/\/+$/, '');
+        if (basePath === '/api' && normalizedEndpoint.startsWith('/api/')) {
+          return normalizedEndpoint;
+        }
+        if (!basePath) {
+          return normalizedEndpoint;
+        }
+      }
+    } catch {
+      // fall through to standard joining
+    }
+  }
   if (API_BASE_URL.endsWith('/api') && normalizedEndpoint.startsWith('/api/')) {
     return `${API_BASE_URL}${normalizedEndpoint.slice(4)}`;
   }
@@ -574,7 +600,7 @@ export const adminDeleteAccountApi = async (
 export const adminBulkDeleteAccountsApi = async (
   token: string | null,
   ids: string[]
-): Promise<{ ok: boolean; offlineFallback?: boolean; message?: string }> => {
+): Promise<{ ok: boolean; status?: number; offlineFallback?: boolean; deletedIds?: string[]; deletedCount?: number; message?: string }> => {
   try {
     const res = await fetch(buildApiUrl('/api/admin/accounts/bulk-delete'), {
       method: 'POST',
@@ -583,9 +609,15 @@ export const adminBulkDeleteAccountsApi = async (
       body: JSON.stringify({ ids }),
     });
     const data = await safeParseJson(res);
-    return { ok: res.ok && Boolean(data.success), message: data.message };
+    return {
+      ok: res.ok && Boolean(data.success),
+      status: res.status,
+      deletedIds: Array.isArray(data.deletedIds) ? data.deletedIds : undefined,
+      deletedCount: typeof data.deletedCount === 'number' ? data.deletedCount : undefined,
+      message: data.message,
+    };
   } catch {
-    return { ok: false, offlineFallback: true };
+    return { ok: false, offlineFallback: true, message: 'Gagal menghubungi server saat menghapus akun.' };
   }
 };
 
@@ -707,14 +739,75 @@ export const deleteScheduleApi = async (
   }
 };
 
+export const bulkDeleteSchedulesApi = async (
+  token: string | null,
+  ids: string[]
+): Promise<{ ok: boolean; status?: number; offlineFallback?: boolean; deletedIds?: string[]; message?: string }> => {
+  try {
+    const res = await fetch(buildApiUrl('/api/schedules/bulk-delete'), {
+      method: 'POST',
+      credentials: 'include',
+      headers: buildApiHeaders(token, true),
+      body: JSON.stringify({ ids }),
+    });
+    const data = await safeParseJson(res);
+    return {
+      ok: res.ok && Boolean(data.success),
+      status: res.status,
+      deletedIds: Array.isArray(data.deletedIds) ? data.deletedIds : undefined,
+      message: data.message,
+    };
+  } catch {
+    return { ok: false, offlineFallback: true, message: 'Gagal menghubungi server saat menghapus jadwal.' };
+  }
+};
+
 // =========================================================
 // TASKS, NOTIFICATIONS & SUBMISSIONS API CLIENT
 // =========================================================
+const fetchApiWithFallback = async (
+  endpoint: string,
+  init: RequestInit,
+  timeoutMs = 18000
+): Promise<{ res: globalThis.Response; usedUrl: string }> => {
+  const normalizedEndpoint = endpoint.startsWith('/') ? endpoint : `/${endpoint}`;
+  const primaryUrl = buildApiUrl(normalizedEndpoint);
+
+  const attemptFetch = async (targetUrl: string): Promise<globalThis.Response> => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      return await fetch(targetUrl, {
+        ...init,
+        signal: controller.signal,
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  try {
+    const res = await attemptFetch(primaryUrl);
+    return { res, usedUrl: primaryUrl };
+  } catch (primaryErr) {
+    // If cross-origin VITE_API_URL failed due to network/CORS, try same-origin endpoint once
+    if (primaryUrl !== normalizedEndpoint) {
+      try {
+        const res = await attemptFetch(normalizedEndpoint);
+        return { res, usedUrl: normalizedEndpoint };
+      } catch {
+        // Throw original or secondary failure below
+      }
+    }
+    throw primaryErr;
+  }
+};
+
 export const fetchTasksApi = async (
   token: string | null
 ): Promise<{ ok: boolean; status?: number; offlineFallback?: boolean; tasks?: Task[]; message?: string }> => {
   try {
-    const res = await fetch(buildApiUrl('/api/tasks'), {
+    const { res } = await fetchApiWithFallback('/api/tasks', {
       credentials: 'include',
       headers: buildApiHeaders(token),
     });
@@ -726,7 +819,7 @@ export const fetchTasksApi = async (
       message: data.message || (!res.ok ? `Gagal memuat tugas (HTTP ${res.status}).` : undefined),
     };
   } catch {
-    return { ok: false, offlineFallback: true, message: 'Tidak dapat terhubung ke server untuk memuat tugas.' };
+    return { ok: false, offlineFallback: true, message: 'Server API tugas tidak merespons saat memuat daftar tugas.' };
   }
 };
 
@@ -743,33 +836,56 @@ export const createTaskApi = async (
   notifiedStudentsCount?: number;
   message?: string;
 }> => {
+  const endpoint = '/api/tasks';
   try {
-    const res = await fetch(buildApiUrl('/api/tasks'), {
+    const { res, usedUrl } = await fetchApiWithFallback(endpoint, {
       method: 'POST',
       credentials: 'include',
       headers: buildApiHeaders(token, true),
       body: JSON.stringify(payload),
     });
     const data = await safeParseJson(res);
-    const fallbackStatusMsg = !res.ok
+    const ok = res.ok && Boolean(data.success);
+    const category = ok ? undefined : classifyHttpError(res, data);
+    const fallbackStatusMsg = !ok
       ? res.status === 401
         ? 'Sesi otentikasi tidak valid atau telah berakhir. Silakan login kembali.'
         : res.status === 403
         ? 'Anda tidak memiliki hak akses untuk membuat tugas.'
-        : `Server mengembalikan status ${res.status} saat menyimpan tugas.`
+        : res.status === 404 || category === 'DEPLOYMENT_CONFIG_ERROR'
+        ? 'Endpoint penyimpanan tugas tidak ditemukan (HTTP 404). Pastikan routing API aktif.'
+        : `Server gagal menyimpan tugas (HTTP ${res.status}). Silakan coba kembali.`
       : undefined;
+    const message = typeof data.message === 'string' && data.message.trim() ? data.message : fallbackStatusMsg;
+
+    logApiCall({ method: 'POST', endpoint, url: usedUrl, status: res.status, category, message });
     return {
-      ok: res.ok && Boolean(data.success),
+      ok,
       status: res.status,
       task: data.task,
       notifiedStudentsCount: data.notifiedStudentsCount,
-      message: data.message || fallbackStatusMsg,
+      message,
     };
-  } catch {
+  } catch (err) {
+    const isAbort = err instanceof Error && err.name === 'AbortError';
+    const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+    const msg = isOffline
+      ? 'Perangkat sedang offline. Periksa koneksi internet Anda lalu coba kirim kembali.'
+      : isAbort
+      ? 'Server membutuhkan waktu terlalu lama saat menyimpan tugas (timeout). Silakan coba lagi.'
+      : 'Permintaan ke endpoint penyimpanan tugas tidak mendapat respons dari server backend. Pastikan server API aktif atau coba lagi.';
+    logApiCall({
+      method: 'POST',
+      endpoint,
+      url: buildApiUrl(endpoint),
+      status: 'NETWORK_ERROR',
+      category: 'BACKEND_UNREACHABLE',
+      message: `${msg} (${err instanceof Error ? err.message : String(err)})`,
+    });
     return {
       ok: false,
       offlineFallback: true,
-      message: 'Tidak dapat menghubungi server saat menyimpan tugas. Periksa koneksi jaringan Anda.',
+      message: msg,
     };
   }
 };
@@ -779,30 +895,50 @@ export const updateTaskApi = async (
   id: string,
   payload: Partial<Task>
 ): Promise<{ ok: boolean; status?: number; offlineFallback?: boolean; task?: Task; message?: string }> => {
+  const endpoint = `/api/tasks/${encodeURIComponent(id)}`;
   try {
-    const res = await fetch(buildApiUrl(`/api/tasks/${encodeURIComponent(id)}`), {
+    const { res, usedUrl } = await fetchApiWithFallback(endpoint, {
       method: 'PUT',
       credentials: 'include',
       headers: buildApiHeaders(token, true),
       body: JSON.stringify(payload),
     });
     const data = await safeParseJson(res);
-    const fallbackStatusMsg = !res.ok
+    const ok = res.ok && Boolean(data.success);
+    const category = ok ? undefined : classifyHttpError(res, data);
+    const fallbackStatusMsg = !ok
       ? res.status === 401
         ? 'Sesi otentikasi berakhir. Silakan login kembali.'
-        : `Server mengembalikan status ${res.status} saat memperbarui tugas.`
+        : `Server gagal memperbarui tugas (HTTP ${res.status}).`
       : undefined;
+    const message = typeof data.message === 'string' && data.message.trim() ? data.message : fallbackStatusMsg;
+    logApiCall({ method: 'PUT', endpoint, url: usedUrl, status: res.status, category, message });
     return {
-      ok: res.ok && Boolean(data.success),
+      ok,
       status: res.status,
       task: data.task,
-      message: data.message || fallbackStatusMsg,
+      message,
     };
-  } catch {
+  } catch (err) {
+    const isAbort = err instanceof Error && err.name === 'AbortError';
+    const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+    const msg = isOffline
+      ? 'Perangkat sedang offline. Periksa koneksi internet Anda lalu coba kembali.'
+      : isAbort
+      ? 'Server membutuhkan waktu terlalu lama saat memperbarui tugas (timeout).'
+      : 'Endpoint pembaruan tugas tidak mendapat respons dari server backend.';
+    logApiCall({
+      method: 'PUT',
+      endpoint,
+      url: buildApiUrl(endpoint),
+      status: 'NETWORK_ERROR',
+      category: 'BACKEND_UNREACHABLE',
+      message: `${msg} (${err instanceof Error ? err.message : String(err)})`,
+    });
     return {
       ok: false,
       offlineFallback: true,
-      message: 'Tidak dapat menghubungi server saat memperbarui tugas. Periksa koneksi jaringan Anda.',
+      message: msg,
     };
   }
 };
@@ -983,15 +1119,59 @@ export const submitTaskWorkApi = async (
       body: JSON.stringify({ taskId, file, notes }),
     });
     const data = await safeParseJson(res);
+    const sizeErrMsg =
+      res.status === 413
+        ? 'Ukuran file terlalu besar untuk diunggah ke server. Gunakan berkas maksimal ~3 MB atau kompres PDF terlebih dahulu.'
+        : undefined;
     return {
       ok: res.ok && Boolean(data.success),
       status: res.status,
       submission: data.submission,
       task: data.task,
-      message: data.message,
+      message: data.message || sizeErrMsg,
     };
   } catch {
     return { ok: false, offlineFallback: true, message: 'Gagal terhubung ke server saat mengumpulkan tugas.' };
+  }
+};
+
+export const fetchSubmissionFileBlobApi = async (
+  token: string | null,
+  submissionId: string,
+  download = false
+): Promise<{
+  ok: boolean;
+  status?: number;
+  blob?: Blob;
+  contentType?: string;
+  message?: string;
+}> => {
+  try {
+    const query = download ? '?download=1' : '';
+    const res = await fetch(buildApiUrl(`/api/submissions/${encodeURIComponent(submissionId)}/file${query}`), {
+      method: 'GET',
+      credentials: 'include',
+      headers: buildApiHeaders(token),
+    });
+
+    if (!res.ok) {
+      let msg = `Gagal memuat berkas dokumen (HTTP ${res.status}).`;
+      try {
+        const errData = await res.json();
+        if (errData && typeof errData.message === 'string' && errData.message) {
+          msg = errData.message;
+        }
+      } catch {
+        // ignore non-json error
+      }
+      return { ok: false, status: res.status, message: msg };
+    }
+
+    const blob = await res.blob();
+    const contentType = res.headers.get('content-type') || blob.type || 'application/octet-stream';
+    return { ok: true, status: res.status, blob, contentType };
+  } catch {
+    return { ok: false, message: 'Tidak dapat terhubung ke server untuk memuat pratinjau dokumen.' };
   }
 };
 

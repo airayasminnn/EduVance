@@ -48,6 +48,7 @@ import {
   createScheduleApi,
   updateScheduleApi,
   deleteScheduleApi,
+  bulkDeleteSchedulesApi,
   fetchTasksApi,
   createTaskApi,
   updateTaskApi,
@@ -62,6 +63,7 @@ import {
   submitTaskWorkApi,
   gradeSubmissionApi,
   deleteSubmissionApi,
+  fetchSubmissionFileBlobApi,
 } from '../utils/authUtils';
 
 const normalizeLegacySchoolText = (value?: string): string | undefined => {
@@ -86,7 +88,7 @@ export interface ConfirmDialogConfig {
   confirmLabel?: string;
   cancelLabel?: string;
   isDestructive?: boolean;
-  onConfirm: () => void;
+  onConfirm: () => void | Promise<void>;
   onCancel?: () => void;
 }
 
@@ -158,8 +160,8 @@ interface SchoolHubContextType {
   notes: Note[];
   addNote: (note: Omit<Note, 'id' | 'createdAt' | 'updatedAt' | 'authorId' | 'authorName' | 'authorRole'>) => void;
   updateNote: (id: string, note: Partial<Note>) => void;
-  deleteNote: (id: string) => void;
-  deleteMultipleNotes: (ids: string[]) => void;
+  deleteNote: (id: string) => boolean;
+  deleteMultipleNotes: (ids: string[]) => boolean;
   togglePinNote: (id: string) => void;
 
   // Subjects Management (Admin)
@@ -171,14 +173,15 @@ interface SchoolHubContextType {
   // Accounts Management (Admin)
   addUserAccount: (user: Partial<UserProfile> & { name: string; username: string; email: string; password?: string; role: UserRole }) => Promise<boolean>;
   updateUserAccount: (id: string, updated: Partial<UserProfile>) => void;
-  deleteUserAccount: (id: string) => void;
-  deleteMultipleUserAccounts: (ids: string[]) => { success: boolean; count: number };
+  deleteUserAccount: (id: string) => Promise<boolean>;
+  deleteMultipleUserAccounts: (ids: string[]) => Promise<{ success: boolean; count: number }>;
 
   // Schedules
   schedules: ScheduleItem[];
   addSchedule: (schedule: Omit<ScheduleItem, 'id'>) => Promise<boolean>;
   updateSchedule: (id: string, schedule: Partial<ScheduleItem>) => Promise<boolean>;
   deleteSchedule: (id: string) => Promise<boolean>;
+  deleteMultipleSchedules: (ids: string[]) => Promise<boolean>;
 
   // Task Submissions (Upload tugas siswa & Penilaian Guru)
   submissions: TaskSubmission[];
@@ -189,6 +192,10 @@ interface SchoolHubContextType {
   ) => Promise<{ success: boolean; message: string }>;
   gradeTaskSubmission: (submissionId: string, grade: number, feedback?: string) => Promise<boolean>;
   deleteTaskSubmission: (submissionId: string) => Promise<boolean>;
+  fetchSubmissionFileBlob: (
+    submissionId: string,
+    download?: boolean
+  ) => Promise<{ ok: boolean; status?: number; blob?: Blob; contentType?: string; message?: string }>;
 
   // Rekap Nilai (Admin, Guru, Siswa)
   grades: StudentGrade[];
@@ -1404,10 +1411,17 @@ export const SchoolHubProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     window.addEventListener('online', handleOnline);
     document.addEventListener('visibilitychange', handleVisibility);
 
+    const pollTimer = setInterval(() => {
+      if (document.visibilityState === 'visible' && (!ws || ws.readyState !== WebSocket.OPEN)) {
+        reloadTasksAndNotifications();
+      }
+    }, 25000);
+
     return () => {
       isDisposed = true;
       window.removeEventListener('online', handleOnline);
       document.removeEventListener('visibilitychange', handleVisibility);
+      clearInterval(pollTimer);
       if (reconnectTimer) clearTimeout(reconnectTimer);
       if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
         ws.close();
@@ -1638,15 +1652,21 @@ export const SchoolHubProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     showToast('Catatan berhasil diperbarui!', 'success');
   };
 
-  const deleteNote = (id: string) => {
+  const deleteNote = (id: string): boolean => {
     const target = notes.find((n) => n.id === id);
+    if (!target) return false;
+    if (currentUser.role !== 'admin' && target.authorId !== currentUser.id) {
+      showToast('Akses ditolak: Anda hanya dapat menghapus catatan yang Anda buat sendiri.', 'error');
+      return false;
+    }
     setNotes((prev) => prev.filter((n) => n.id !== id));
     logActivity(`Menghapus catatan "${target?.title || id}"`, 'note');
     showToast('Catatan telah dihapus.', 'info');
+    return true;
   };
 
-  const deleteMultipleNotes = (ids: string[]) => {
-    if (!ids || ids.length === 0) return;
+  const deleteMultipleNotes = (ids: string[]): boolean => {
+    if (!ids || ids.length === 0) return false;
     const idSet = new Set(ids);
     const deletable = notes.filter((n) => {
       if (!idSet.has(n.id)) return false;
@@ -1655,14 +1675,15 @@ export const SchoolHubProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     });
 
     if (deletable.length === 0) {
-      showToast('Tidak ada catatan yang dapat dihapus.', 'warning');
-      return;
+      showToast('Akses ditolak: Anda hanya dapat menghapus catatan milik Anda sendiri.', 'error');
+      return false;
     }
 
     const deletableIds = new Set(deletable.map((n) => n.id));
     setNotes((prev) => prev.filter((n) => !deletableIds.has(n.id)));
     logActivity(`Menghapus massal ${deletable.length} catatan belajar`, 'note');
     showToast(`Berhasil menghapus ${deletable.length} catatan.`, 'success');
+    return true;
   };
 
   const togglePinNote = (id: string) => {
@@ -1724,25 +1745,35 @@ export const SchoolHubProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     showToast('Data akun berhasil diperbarui!', 'success');
   };
 
-  const deleteUserAccount = (id: string) => {
+  const deleteUserAccount = async (id: string): Promise<boolean> => {
+    if (currentUser.role !== 'admin') {
+      showToast('Akses ditolak: Hanya Administrator yang berhak menghapus akun.', 'error');
+      return false;
+    }
     if (currentUser.id === id) {
       showToast('Anda tidak dapat menghapus akun yang sedang aktif digunakan.', 'error');
-      return;
+      return false;
     }
     if (id === 'usr_admin_001' || id === 'adm_schoolhub_01') {
       showToast('Akun Administrator utama dilindungi dan tidak boleh dihapus.', 'error');
-      return;
+      return false;
     }
     const target = accounts.find((a) => a.id === id);
-    if (authToken) {
-      adminDeleteAccountApi(authToken, id);
+    const res = await adminDeleteAccountApi(authTokenRef.current, id);
+    if (!res.ok) {
+      showToast(res.message || 'Gagal menghapus akun pengguna di database.', 'error');
+      return false;
     }
+
     setAccounts((prev) => prev.filter((a) => a.id !== id));
-    logActivity(`Menghapus akun ${target?.role.toUpperCase()}: ${target?.name}`, 'account');
-    showToast(`Akun "${target?.name}" berhasil dihapus.`, 'info');
+    logActivity(`Menghapus akun ${target?.role.toUpperCase() || 'PENGGUNA'}: ${target?.name || id}`, 'account');
+    showToast(`Akun "${target?.name || id}" berhasil dihapus.`, 'success');
+    return true;
   };
 
-  const deleteMultipleUserAccounts = (ids: string[]): { success: boolean; count: number } => {
+  const deleteMultipleUserAccounts = async (
+    ids: string[]
+  ): Promise<{ success: boolean; count: number }> => {
     if (currentUser.role !== 'admin') {
       showToast('Akses ditolak: Hanya Administrator yang berhak menghapus akun.', 'error');
       return { success: false, count: 0 };
@@ -1764,14 +1795,18 @@ export const SchoolHubProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     }
 
     const toDeleteIds = toDelete.map((a) => a.id);
-    if (authToken) {
-      adminBulkDeleteAccountsApi(authToken, toDeleteIds);
+    const apiRes = await adminBulkDeleteAccountsApi(authTokenRef.current, toDeleteIds);
+    if (!apiRes.ok) {
+      showToast(apiRes.message || 'Gagal menghapus akun terpilih di database.', 'error');
+      return { success: false, count: 0 };
     }
-    const toDeleteSet = new Set(toDeleteIds);
+
+    const confirmedIds = apiRes.deletedIds && apiRes.deletedIds.length > 0 ? apiRes.deletedIds : toDeleteIds;
+    const toDeleteSet = new Set(confirmedIds);
     setAccounts((prev) => prev.filter((a) => !toDeleteSet.has(a.id)));
-    logActivity(`Menghapus massal ${toDelete.length} akun pengguna`, 'account');
-    showToast(`Berhasil menghapus ${toDelete.length} akun pengguna.`, 'success');
-    return { success: true, count: toDelete.length };
+    logActivity(`Menghapus massal ${confirmedIds.length} akun pengguna`, 'account');
+    showToast(`Berhasil menghapus ${confirmedIds.length} akun pengguna.`, 'success');
+    return { success: true, count: confirmedIds.length };
   };
 
   // ================= SCHEDULES CRUD (Senin–Jumat strictly enforced) =================
@@ -1900,6 +1935,46 @@ export const SchoolHubProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     setSchedules((prev) => prev.filter((sch) => sch.id !== id));
     logActivity(`Menghapus jadwal "${existing.subject}" (${existing.day})`, 'schedule');
     showToast('Jadwal pelajaran telah dihapus.', 'info');
+    return true;
+  };
+
+  const deleteMultipleSchedules = async (ids: string[]): Promise<boolean> => {
+    if (currentUser.role === 'siswa') {
+      showToast('Akses ditolak: Siswa tidak diizinkan menghapus jadwal pelajaran.', 'error');
+      return false;
+    }
+    if (!ids || ids.length === 0) return false;
+
+    const idSet = new Set(ids);
+    const authorized = schedules.filter(
+      (sch) => idSet.has(sch.id) && canUserManageSchedule(currentUser, sch)
+    );
+
+    if (authorized.length === 0) {
+      showToast('Akses ditolak: Tidak ada jadwal yang sesuai dengan kewenangan Anda.', 'error');
+      return false;
+    }
+
+    const authorizedIds = authorized.map((sch) => sch.id);
+    if (authTokenRef.current) {
+      const apiRes = await bulkDeleteSchedulesApi(authTokenRef.current, authorizedIds);
+      if (!apiRes.ok && !apiRes.offlineFallback) {
+        showToast(apiRes.message || 'Gagal menghapus jadwal pelajaran di server.', 'error');
+        return false;
+      }
+      const deletedSet = new Set(
+        apiRes.deletedIds && apiRes.deletedIds.length > 0 ? apiRes.deletedIds : authorizedIds
+      );
+      setSchedules((prev) => prev.filter((sch) => !deletedSet.has(sch.id)));
+      logActivity(`Menghapus massal ${deletedSet.size} jadwal pelajaran`, 'schedule');
+      showToast(`Berhasil menghapus ${deletedSet.size} jadwal pelajaran.`, 'success');
+      return true;
+    }
+
+    const deletedSet = new Set(authorizedIds);
+    setSchedules((prev) => prev.filter((sch) => !deletedSet.has(sch.id)));
+    logActivity(`Menghapus massal ${deletedSet.size} jadwal pelajaran`, 'schedule');
+    showToast(`Berhasil menghapus ${deletedSet.size} jadwal pelajaran.`, 'success');
     return true;
   };
 
@@ -2057,6 +2132,13 @@ export const SchoolHubProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     return true;
   };
 
+  const fetchSubmissionFileBlob = useCallback(
+    async (submissionId: string, download = false) => {
+      return fetchSubmissionFileBlobApi(authTokenRef.current, submissionId, download);
+    },
+    []
+  );
+
   // ================= REKAP NILAI =================
   const addStudentGrade = (
     gradeData: Omit<StudentGrade, 'id' | 'updatedAt' | 'updatedBy'>
@@ -2128,9 +2210,22 @@ export const SchoolHubProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     }
     if (!ids || ids.length === 0) return false;
     const idSet = new Set(ids);
-    setGrades((prev) => prev.filter((g) => !idSet.has(g.id)));
-    logActivity(`Menghapus ${ids.length} data rekap nilai`, 'account');
-    showToast(`${ids.length} rekaman nilai berhasil dihapus.`, 'info');
+    const authorized = grades.filter((g) => {
+      if (!idSet.has(g.id)) return false;
+      if (currentUser.role === 'admin') return true;
+      if (!currentUser.subjectTaught) return g.teacherId === currentUser.id;
+      return g.subject.toLowerCase() === currentUser.subjectTaught.toLowerCase();
+    });
+
+    if (authorized.length === 0) {
+      showToast('Akses ditolak: Anda hanya dapat menghapus data nilai sesuai mata pelajaran Anda.', 'error');
+      return false;
+    }
+
+    const authorizedIds = new Set(authorized.map((g) => g.id));
+    setGrades((prev) => prev.filter((g) => !authorizedIds.has(g.id)));
+    logActivity(`Menghapus ${authorized.length} data rekap nilai`, 'account');
+    showToast(`Berhasil menghapus ${authorized.length} rekaman nilai.`, 'success');
     return true;
   };
 
@@ -2234,10 +2329,12 @@ export const SchoolHubProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         addSchedule,
         updateSchedule,
         deleteSchedule,
+        deleteMultipleSchedules,
         submissions,
         submitTaskWork,
         gradeTaskSubmission,
         deleteTaskSubmission,
+        fetchSubmissionFileBlob,
         grades,
         addStudentGrade,
         updateStudentGrade,

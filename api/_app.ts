@@ -40,22 +40,42 @@ const PORT = cliPort || (process.env.APP_PORT ? Number(process.env.APP_PORT) : (
 
 const app = express();
 
-const isOriginAllowedServer = (origin: string): boolean => {
+const isOriginAllowedServer = (origin: string, reqHost?: string): boolean => {
   if (!origin) return false;
-  const customOrigins = (process.env.CORS_ALLOWED_ORIGINS || '').trim();
-  if (customOrigins) {
-    return customOrigins.split(',').some((item) => {
-      const trimmed = item.trim().replace(/\/+$/, '');
-      return trimmed !== '*' && trimmed.toLowerCase() === origin.replace(/\/+$/, '').toLowerCase();
-    });
+  const cleanOrigin = origin.trim().replace(/\/+$/, '');
+  const lower = cleanOrigin.toLowerCase();
+
+  // Always allow same-host origin
+  if (reqHost) {
+    try {
+      const originHost = new URL(cleanOrigin).host.toLowerCase();
+      if (originHost === reqHost.toLowerCase()) return true;
+    } catch {
+      // ignore invalid origin URL
+    }
   }
-  const lower = origin.toLowerCase();
-  return (
+
+  // Always allow local dev, Vercel deployments, and AI Studio preview origins
+  if (
     lower.startsWith('http://localhost') ||
     lower.startsWith('http://127.0.0.1') ||
     lower.endsWith('.vercel.app') ||
     lower.endsWith('.run.app')
-  );
+  ) {
+    return true;
+  }
+
+  const customOrigins = (process.env.CORS_ALLOWED_ORIGINS || '')
+    .trim()
+    .replace(/^["']+|["']+$/g, '');
+  if (customOrigins) {
+    return customOrigins.split(',').some((item) => {
+      const trimmed = item.trim().replace(/^["']+|["']+$/g, '').replace(/\/+$/, '');
+      return trimmed !== '*' && trimmed.toLowerCase() === lower;
+    });
+  }
+
+  return false;
 };
 
 app.use((req: Request, res: Response, next: NextFunction) => {
@@ -70,7 +90,8 @@ app.use((req: Request, res: Response, next: NextFunction) => {
   }
 
   const origin = req.headers.origin;
-  if (origin && isOriginAllowedServer(origin)) {
+  const reqHost = typeof req.headers.host === 'string' ? req.headers.host : undefined;
+  if (origin && isOriginAllowedServer(origin, reqHost)) {
     res.setHeader('Access-Control-Allow-Origin', origin);
     res.setHeader('Vary', 'Origin');
     res.setHeader('Access-Control-Allow-Credentials', 'true');
@@ -534,6 +555,7 @@ const syncSupabaseRuntimeSecret = async (): Promise<void> => {
         apikey: SUPABASE_SERVICE_KEY,
         Authorization: `Bearer ${SUPABASE_SERVICE_KEY}`,
       },
+      signal: AbortSignal.timeout(6000),
     });
     if (readRes.status === 404) {
       supabaseTableAvailable = false;
@@ -561,12 +583,14 @@ const syncSupabaseRuntimeSecret = async (): Promise<void> => {
         data: { sessionSecret: generated },
         updated_at: new Date().toISOString(),
       }),
+      signal: AbortSignal.timeout(6000),
     });
     const rereadRes = await fetch(`${SUPABASE_URL}/rest/v1/schoolhub_state?id=eq.runtime_config&select=data`, {
       headers: {
         apikey: SUPABASE_SERVICE_KEY,
         Authorization: `Bearer ${SUPABASE_SERVICE_KEY}`,
       },
+      signal: AbortSignal.timeout(6000),
     });
     if (rereadRes.ok) {
       const rereadRows = (await rereadRes.json()) as Array<{ data?: { sessionSecret?: string } }>;
@@ -581,8 +605,8 @@ const syncSupabaseRuntimeSecret = async (): Promise<void> => {
   }
 };
 
-const syncDbToSupabase = async (): Promise<void> => {
-  if (!supabaseTableAvailable) return;
+const syncDbToSupabase = async (): Promise<{ ok: boolean; error?: string }> => {
+  if (!supabaseTableAvailable) return { ok: true };
   try {
     const res = await fetch(`${SUPABASE_URL}/rest/v1/schoolhub_state?on_conflict=id`, {
       method: 'POST',
@@ -597,20 +621,26 @@ const syncDbToSupabase = async (): Promise<void> => {
         data: dbState,
         updated_at: new Date().toISOString(),
       }),
+      signal: AbortSignal.timeout(7500),
     });
     if (res.status === 404) {
       supabaseTableAvailable = false;
       supabaseLastError = 'Tabel schoolhub_state belum ditemukan di Supabase.';
       console.warn('[Supabase] Table schoolhub_state not found; using local/tmp storage.');
-    } else if (!res.ok) {
-      supabaseLastError = `Supabase HTTP ${res.status}`;
-      console.warn('[Supabase] Failed to sync state:', res.status);
-    } else {
-      supabaseLastError = null;
+      return { ok: true };
     }
+    if (!res.ok) {
+      const errBody = await res.text().catch(() => '');
+      supabaseLastError = `Supabase HTTP ${res.status}`;
+      console.error('[Supabase] Failed to sync state:', res.status, errBody.slice(0, 300));
+      return { ok: false, error: supabaseLastError };
+    }
+    supabaseLastError = null;
+    return { ok: true };
   } catch (err) {
     supabaseLastError = err instanceof Error ? err.message : String(err);
-    console.warn('[Supabase] Sync error:', err);
+    console.error('[Supabase] Sync error:', err);
+    return { ok: false, error: supabaseLastError };
   }
 };
 
@@ -626,6 +656,7 @@ const ensureRemoteDbLoaded = async (force = false): Promise<void> => {
         apikey: SUPABASE_SERVICE_KEY,
         Authorization: `Bearer ${SUPABASE_SERVICE_KEY}`,
       },
+      signal: AbortSignal.timeout(6500),
     });
     if (res.status === 404) {
       supabaseTableAvailable = false;
@@ -664,7 +695,16 @@ const ensureRemoteDbLoaded = async (force = false): Promise<void> => {
 
 const persistDbAsync = async (): Promise<void> => {
   persistLocalDiskDb();
-  await syncDbToSupabase();
+  if (IS_SUPABASE_CONFIGURED && supabaseTableAvailable) {
+    let syncRes = await syncDbToSupabase();
+    if (!syncRes.ok) {
+      // One fast retry for transient Supabase network/edge hiccups
+      syncRes = await syncDbToSupabase();
+    }
+    if (!syncRes.ok && supabaseTableAvailable) {
+      throw new Error(`Gagal menyimpan perubahan ke database (${syncRes.error || 'Supabase sync failed'}).`);
+    }
+  }
   lastRemoteSyncAt = Date.now();
 };
 
@@ -1675,6 +1715,7 @@ app.delete('/api/admin/accounts/:id', requireAdminAuth, async (req: Authenticate
   }
 
   dbState.users.splice(idx, 1);
+  dbState.notifications = dbState.notifications.filter((n) => n.recipientId !== targetId);
   await persistDbAsync();
   res.json({ success: true, message: 'Akun pengguna berhasil dihapus.' });
 });
@@ -1687,11 +1728,26 @@ app.post('/api/admin/accounts/bulk-delete', requireAdminAuth, async (req: Authen
   }
   const protectedIds = new Set([req.authUser!.id, 'usr_admin_001', 'adm_schoolhub_01']);
   const deleteSet = new Set(ids.filter((id: unknown): id is string => typeof id === 'string' && !protectedIds.has(id)));
-  const beforeCount = dbState.users.length;
-  dbState.users = dbState.users.filter((u) => !deleteSet.has(u.id));
-  const deletedCount = beforeCount - dbState.users.length;
-  if (deletedCount > 0) await persistDbAsync();
-  res.json({ success: true, deletedCount, message: `Berhasil menghapus ${deletedCount} akun.` });
+  const deletedIds = dbState.users.filter((u) => deleteSet.has(u.id)).map((u) => u.id);
+
+  if (deletedIds.length === 0) {
+    res.status(403).json({
+      success: false,
+      message: 'Tidak ada akun valid yang dapat dihapus. Akun Admin utama dan akun aktif dilindungi.',
+    });
+    return;
+  }
+
+  const actualDeleteSet = new Set(deletedIds);
+  dbState.users = dbState.users.filter((u) => !actualDeleteSet.has(u.id));
+  dbState.notifications = dbState.notifications.filter((n) => !actualDeleteSet.has(n.recipientId));
+  await persistDbAsync();
+  res.json({
+    success: true,
+    deletedIds,
+    deletedCount: deletedIds.length,
+    message: `Berhasil menghapus ${deletedIds.length} akun.`,
+  });
 });
 
 // =========================================================
@@ -1890,6 +1946,47 @@ app.delete('/api/schedules/:id', requireAuth, async (req: AuthenticatedRequest, 
   });
 });
 
+app.post('/api/schedules/bulk-delete', requireAuth, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+  const user = req.authUser!;
+  if (user.role === 'siswa') {
+    res.status(403).json({
+      success: false,
+      message: 'Akses ditolak: Siswa tidak diperbolehkan menghapus jadwal pelajaran.',
+    });
+    return;
+  }
+
+  const { ids } = req.body || {};
+  if (!Array.isArray(ids) || ids.length === 0) {
+    res.status(400).json({ success: false, message: 'Daftar ID jadwal wajib diisi.' });
+    return;
+  }
+
+  const requestedSet = new Set(ids.filter((id: unknown): id is string => typeof id === 'string'));
+  const authorizedIds = dbState.schedules
+    .filter((s) => requestedSet.has(s.id) && canManageScheduleBackend(user, s))
+    .map((s) => s.id);
+
+  if (authorizedIds.length === 0) {
+    res.status(403).json({
+      success: false,
+      message: 'Tidak ada jadwal yang diizinkan untuk dihapus dengan hak akses Anda.',
+    });
+    return;
+  }
+
+  const deleteSet = new Set(authorizedIds);
+  dbState.schedules = dbState.schedules.filter((s) => !deleteSet.has(s.id));
+  await persistDbAsync();
+
+  res.json({
+    success: true,
+    deletedIds: authorizedIds,
+    deletedCount: authorizedIds.length,
+    message: `Berhasil menghapus ${authorizedIds.length} jadwal pelajaran.`,
+  });
+});
+
 // =========================================================
 // TASKS (TUGAS & PR), NOTIFICATIONS & SUBMISSIONS API
 // =========================================================
@@ -2031,7 +2128,16 @@ app.post('/api/tasks', requireAuth, async (req: AuthenticatedRequest, res: Respo
       createdNotifications.push(notif);
     }
 
-    await persistDbAsync();
+    try {
+      await persistDbAsync();
+    } catch (persistErr) {
+      // Atomic rollback so unsaved task & notifications never remain in memory or reach students
+      const createdNotifIds = new Set(createdNotifications.map((n) => n.id));
+      dbState.tasks = dbState.tasks.filter((t) => t.id !== newTask.id);
+      dbState.notifications = dbState.notifications.filter((n) => !createdNotifIds.has(n.id));
+      persistLocalDiskDb();
+      throw persistErr;
+    }
 
     // Step 3: Push real-time WebSocket updates to connected targeted clients
     broadcastTaskEvent({ type: 'task:created', task: newTask }, newTask.targetGrade);
@@ -2321,19 +2427,170 @@ app.delete('/api/notifications', requireAuth, async (req: AuthenticatedRequest, 
 });
 
 // =========================================================
-// SUBMISSIONS API (Strict Per-Student Isolation)
+// SUBMISSIONS API (Strict Per-Student Isolation & Authenticated Preview)
 // =========================================================
+const canTeacherOrAdminAccessSubmission = (
+  user: StoredUser,
+  submission: StoredSubmission,
+  parentTask?: StoredTask
+): boolean => {
+  if (user.role === 'admin') return true;
+  if (user.role === 'siswa') return submission.studentId === user.id;
+  if (user.role === 'guru') {
+    if (!parentTask) return true;
+    if (parentTask.createdBy === user.id) return true;
+    if (user.subjectTaught && parentTask.subject.toLowerCase() === user.subjectTaught.toLowerCase()) {
+      return true;
+    }
+    return false;
+  }
+  return false;
+};
+
+const toSubmissionClientDto = (sub: StoredSubmission) => ({
+  id: sub.id,
+  taskId: sub.taskId,
+  taskTitle: sub.taskTitle,
+  studentId: sub.studentId,
+  studentName: sub.studentName,
+  studentGrade: sub.studentGrade,
+  submittedAt: sub.submittedAt,
+  status: sub.status,
+  file: {
+    name: sub.file.name,
+    size: sub.file.size,
+    type: sub.file.type,
+    hasFile: Boolean(sub.file.dataBase64),
+  },
+  notes: sub.notes,
+  grade: sub.grade,
+  feedback: sub.feedback,
+  gradedBy: sub.gradedBy,
+  gradedAt: sub.gradedAt,
+});
+
+const resolveSafePreviewMimeType = (fileName: string, declaredMime?: string): { mime: string; forceAttachment: boolean } => {
+  const lowerName = fileName.toLowerCase();
+  const cleanMime = (declaredMime || '').toLowerCase().split(';')[0].trim();
+
+  // Never serve active HTML/SVG inline to prevent stored XSS
+  if (
+    cleanMime === 'text/html' ||
+    cleanMime === 'application/xhtml+xml' ||
+    cleanMime === 'image/svg+xml' ||
+    lowerName.endsWith('.html') ||
+    lowerName.endsWith('.htm') ||
+    lowerName.endsWith('.svg')
+  ) {
+    return { mime: 'application/octet-stream', forceAttachment: true };
+  }
+
+  if (lowerName.endsWith('.pdf') || cleanMime === 'application/pdf') {
+    return { mime: 'application/pdf', forceAttachment: false };
+  }
+  if (lowerName.endsWith('.png') || cleanMime === 'image/png') {
+    return { mime: 'image/png', forceAttachment: false };
+  }
+  if (lowerName.endsWith('.jpg') || lowerName.endsWith('.jpeg') || cleanMime === 'image/jpeg') {
+    return { mime: 'image/jpeg', forceAttachment: false };
+  }
+  if (lowerName.endsWith('.webp') || cleanMime === 'image/webp') {
+    return { mime: 'image/webp', forceAttachment: false };
+  }
+  if (lowerName.endsWith('.gif') || cleanMime === 'image/gif') {
+    return { mime: 'image/gif', forceAttachment: false };
+  }
+  if (lowerName.endsWith('.txt') || lowerName.endsWith('.csv') || lowerName.endsWith('.md') || cleanMime === 'text/plain') {
+    return { mime: 'text/plain; charset=utf-8', forceAttachment: false };
+  }
+
+  return {
+    mime: cleanMime || 'application/octet-stream',
+    forceAttachment: false,
+  };
+};
+
 app.get('/api/submissions', requireAuth, (req: AuthenticatedRequest, res: Response): void => {
   const user = req.authUser!;
-  const list =
-    user.role === 'siswa'
-      ? dbState.submissions.filter((s) => s.studentId === user.id)
-      : dbState.submissions;
+  const list = dbState.submissions.filter((sub) => {
+    const parentTask = dbState.tasks.find((t) => t.id === sub.taskId);
+    return canTeacherOrAdminAccessSubmission(user, sub, parentTask);
+  });
 
-  const sorted = [...list].sort(
-    (a, b) => new Date(b.submittedAt).getTime() - new Date(a.submittedAt).getTime()
-  );
+  const sorted = [...list]
+    .sort((a, b) => new Date(b.submittedAt).getTime() - new Date(a.submittedAt).getTime())
+    .map(toSubmissionClientDto);
   res.json({ success: true, submissions: sorted });
+});
+
+app.get('/api/submissions/:id/file', requireAuth, (req: AuthenticatedRequest, res: Response): void => {
+  const user = req.authUser!;
+  const submission = dbState.submissions.find((s) => s.id === req.params.id);
+  if (!submission) {
+    res.status(404).json({ success: false, message: 'Data pengumpulan tugas tidak ditemukan.' });
+    return;
+  }
+
+  const parentTask = dbState.tasks.find((t) => t.id === submission.taskId);
+  if (!canTeacherOrAdminAccessSubmission(user, submission, parentTask)) {
+    res.status(403).json({
+      success: false,
+      message: 'Akses ditolak: Anda tidak memiliki izin untuk melihat dokumen tugas ini.',
+    });
+    return;
+  }
+
+  const rawData = submission.file?.dataBase64;
+  if (!rawData || typeof rawData !== 'string') {
+    res.status(404).json({
+      success: false,
+      message: 'Berkas dokumen tidak tersedia di server.',
+    });
+    return;
+  }
+
+  let base64Body = rawData;
+  let dataUrlMime = '';
+  const dataUrlMatch = rawData.match(/^data:([^;]+);base64,(.+)$/);
+  if (dataUrlMatch) {
+    dataUrlMime = dataUrlMatch[1];
+    base64Body = dataUrlMatch[2];
+  }
+
+  let fileBuffer: Buffer;
+  try {
+    fileBuffer = Buffer.from(base64Body, 'base64');
+  } catch {
+    res.status(500).json({ success: false, message: 'Format data berkas tidak valid.' });
+    return;
+  }
+
+  if (fileBuffer.length === 0) {
+    res.status(404).json({ success: false, message: 'Isi berkas kosong atau rusak.' });
+    return;
+  }
+
+  const { mime, forceAttachment } = resolveSafePreviewMimeType(
+    submission.file.name,
+    submission.file.type || dataUrlMime
+  );
+
+  const safeFilename = path
+    .basename(submission.file.name || 'dokumen')
+    .replace(/[\r\n"\\]/g, '_')
+    .trim() || 'dokumen';
+  const wantsDownload = req.query.download === '1' || req.query.download === 'true';
+  const dispositionType = forceAttachment || wantsDownload ? 'attachment' : 'inline';
+
+  res.setHeader('Content-Type', mime);
+  res.setHeader('Content-Length', String(fileBuffer.length));
+  res.setHeader(
+    'Content-Disposition',
+    `${dispositionType}; filename="${safeFilename}"; filename*=UTF-8''${encodeURIComponent(safeFilename)}`
+  );
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cache-Control', 'private, no-store, max-age=0');
+  res.status(200).send(fileBuffer);
 });
 
 app.post('/api/submissions', requireAuth, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
@@ -2363,10 +2620,11 @@ app.post('/api/submissions', requireAuth, async (req: AuthenticatedRequest, res:
     return;
   }
 
+  const sanitizedName = path.basename(file.name.trim()).slice(0, 180) || 'lampiran';
   const nowIso = new Date().toISOString();
   const isLate = new Date(task.deadline).getTime() < Date.now();
   const cleanFile = {
-    name: file.name.trim(),
+    name: sanitizedName,
     size: file.size,
     type: typeof file.type === 'string' ? file.type : 'application/octet-stream',
     dataBase64: typeof file.dataBase64 === 'string' ? file.dataBase64 : undefined,
@@ -2407,12 +2665,13 @@ app.post('/api/submissions', requireAuth, async (req: AuthenticatedRequest, res:
   task.updatedAt = nowIso;
 
   await persistDbAsync();
-  broadcastSubmissionEvent('submission:saved', { submission, task }, user.id);
+  const submissionDto = toSubmissionClientDto(submission);
+  broadcastSubmissionEvent('submission:saved', { submission: submissionDto, task }, user.id);
   broadcastTaskEvent({ type: 'task:updated', task });
 
   res.status(201).json({
     success: true,
-    submission,
+    submission: submissionDto,
     task,
     message: 'Tugas berhasil dikumpulkan ke sistem.',
   });
@@ -2432,10 +2691,10 @@ app.post('/api/submissions/:id/grade', requireAuth, async (req: AuthenticatedReq
   }
 
   const parentTask = dbState.tasks.find((t) => t.id === submission.taskId);
-  if (user.role !== 'admin' && parentTask && parentTask.createdBy !== user.id) {
+  if (!canTeacherOrAdminAccessSubmission(user, submission, parentTask)) {
     res.status(403).json({
       success: false,
-      message: 'Akses ditolak: Anda hanya dapat menilai pengumpulan pada tugas yang Anda buat.',
+      message: 'Akses ditolak: Anda hanya dapat menilai pengumpulan pada tugas yang Anda buat atau mata pelajaran Anda.',
     });
     return;
   }
@@ -2470,12 +2729,13 @@ app.post('/api/submissions/:id/grade', requireAuth, async (req: AuthenticatedReq
   dbState.notifications.unshift(gradeNotif);
 
   await persistDbAsync();
-  broadcastSubmissionEvent('submission:graded', { submission }, submission.studentId);
+  const submissionDto = toSubmissionClientDto(submission);
+  broadcastSubmissionEvent('submission:graded', { submission: submissionDto }, submission.studentId);
   sendNotificationToUser(submission.studentId, gradeNotif);
 
   res.json({
     success: true,
-    submission,
+    submission: submissionDto,
     message: `Nilai untuk ${submission.studentName} berhasil disimpan.`,
   });
 });

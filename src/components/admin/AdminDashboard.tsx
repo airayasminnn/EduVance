@@ -18,10 +18,13 @@ import {
   KeyRound,
   X,
   CheckSquare2,
+  Eye,
 } from 'lucide-react';
 import { useSchoolHub } from '../../context/SchoolHubContext';
 import { StatCard } from '../common/StatCard';
 import { Pagination } from '../common/Pagination';
+import { MultideleteBar } from '../common/MultideleteBar';
+import { TaskSubmissionModal } from '../tasks/TaskSubmissionModal';
 import { UserProfile, UserRole, Task } from '../../types';
 import { SCHOOL_NAME, SCHOOL_DOMAIN, validateUsernameForRole } from '../../utils/authUtils';
 
@@ -34,6 +37,7 @@ export const AdminDashboard: React.FC = () => {
     setActivePage,
     accounts,
     tasks,
+    submissions,
     notes,
     subjects,
     categories,
@@ -62,6 +66,7 @@ export const AdminDashboard: React.FC = () => {
 
   const [activeTab, setActiveTab] = useState<'overview' | 'siswa' | 'guru' | 'akun' | 'tugas' | 'mapel' | 'kategori'>('overview');
   const [searchQuery, setSearchQuery] = useState('');
+  const [viewingTaskDetail, setViewingTaskDetail] = useState<Task | null>(null);
 
   // Multidelete states
   const [selectedAccountIds, setSelectedAccountIds] = useState<string[]>([]);
@@ -112,6 +117,9 @@ export const AdminDashboard: React.FC = () => {
     setTaskPage(1);
   };
 
+  const isProtectedAccount = (acc: UserProfile) =>
+    acc.id === currentUser.id || acc.id === 'adm_schoolhub_01' || acc.id === 'usr_admin_001';
+
   const handleToggleSelectAccount = (id: string) => {
     if (id === currentUser.id || id === 'adm_schoolhub_01' || id === 'usr_admin_001') return;
     setSelectedAccountIds((prev) =>
@@ -121,9 +129,10 @@ export const AdminDashboard: React.FC = () => {
 
   const handleSelectAllAccounts = (currentPageAccounts: UserProfile[]) => {
     const selectable = currentPageAccounts
-      .filter((a) => a.id !== currentUser.id && a.id !== 'adm_schoolhub_01' && a.id !== 'usr_admin_001')
+      .filter((a) => !isProtectedAccount(a))
       .map((a) => a.id);
-    const allSelected = selectable.length > 0 && selectable.every((id) => selectedAccountIds.includes(id));
+    if (selectable.length === 0) return;
+    const allSelected = selectable.every((id) => selectedAccountIds.includes(id));
     if (allSelected) {
       setSelectedAccountIds((prev) => prev.filter((id) => !selectable.includes(id)));
     } else {
@@ -138,8 +147,8 @@ export const AdminDashboard: React.FC = () => {
       message: `Apakah Anda yakin ingin menghapus ${selectedAccountIds.length} akun pengguna yang dipilih? Tindakan ini akan menghapus akun dari sistem secara permanen.`,
       confirmLabel: `Ya, Hapus (${selectedAccountIds.length} Akun)`,
       isDestructive: true,
-      onConfirm: () => {
-        const res = deleteMultipleUserAccounts(selectedAccountIds);
+      onConfirm: async () => {
+        const res = await deleteMultipleUserAccounts(selectedAccountIds);
         if (res.success) {
           setSelectedAccountIds([]);
         }
@@ -155,7 +164,8 @@ export const AdminDashboard: React.FC = () => {
 
   const handleSelectAllTasks = (currentPageTasks: Task[]) => {
     const selectable = currentPageTasks.map((t) => t.id);
-    const allSelected = selectable.length > 0 && selectable.every((id) => selectedTaskIds.includes(id));
+    if (selectable.length === 0) return;
+    const allSelected = selectable.every((id) => selectedTaskIds.includes(id));
     if (allSelected) {
       setSelectedTaskIds((prev) => prev.filter((id) => !selectable.includes(id)));
     } else {
@@ -170,12 +180,30 @@ export const AdminDashboard: React.FC = () => {
       message: `Apakah Anda yakin ingin menghapus ${selectedTaskIds.length} tugas yang dipilih? Data tugas akan dihapus secara permanen.`,
       confirmLabel: `Ya, Hapus (${selectedTaskIds.length} Tugas)`,
       isDestructive: true,
-      onConfirm: () => {
-        deleteMultipleTasks(selectedTaskIds);
-        setSelectedTaskIds([]);
+      onConfirm: async () => {
+        const ok = await deleteMultipleTasks(selectedTaskIds);
+        if (ok) {
+          setSelectedTaskIds([]);
+        }
       },
     });
   };
+
+  React.useEffect(() => {
+    const validAccIds = new Set(accounts.filter((a) => !isProtectedAccount(a)).map((a) => a.id));
+    setSelectedAccountIds((prev) => {
+      const next = prev.filter((id) => validAccIds.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [accounts, currentUser.id]);
+
+  React.useEffect(() => {
+    const validTaskIds = new Set(tasks.map((t) => t.id));
+    setSelectedTaskIds((prev) => {
+      const next = prev.filter((id) => validTaskIds.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [tasks]);
 
   // Modals state
   const [isAddAccountOpen, setIsAddAccountOpen] = useState(false);
@@ -559,30 +587,19 @@ export const AdminDashboard: React.FC = () => {
           </div>
 
           {/* Multidelete Action Bar */}
-          {selectedAccountIds.length > 0 && (
-            <div className="p-3.5 rounded-2xl bg-[#970747] text-white flex items-center justify-between shadow-md animate-in slide-in-from-top-2">
-              <span className="text-xs font-bold">
-                {selectedAccountIds.length} Siswa terpilih
-              </span>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => setSelectedAccountIds([])}
-                  className="px-3 py-1.5 rounded-xl bg-white/20 hover:bg-white/30 text-white text-xs font-semibold cursor-pointer transition-colors"
-                >
-                  Batal Pilihan
-                </button>
-                <button
-                  type="button"
-                  onClick={handleMultideleteAccounts}
-                  className="px-4 py-1.5 rounded-xl bg-white text-[#970747] hover:bg-[#F7E5ED] text-xs font-bold flex items-center gap-1.5 shadow-xs cursor-pointer transition-all active:scale-95"
-                >
-                  <Trash2 className="w-3.5 h-3.5 text-[#970747]" />
-                  <span>Hapus yang Dipilih</span>
-                </button>
-              </div>
-            </div>
-          )}
+          <MultideleteBar
+            selectedCount={selectedAccountIds.length}
+            totalSelectableCount={paginatedStudents.filter((s) => !isProtectedAccount(s)).length}
+            allSelectableSelected={
+              paginatedStudents.filter((s) => !isProtectedAccount(s)).length > 0 &&
+              paginatedStudents.filter((s) => !isProtectedAccount(s)).every((s) => selectedAccountIds.includes(s.id))
+            }
+            onToggleSelectAll={() => handleSelectAllAccounts(paginatedStudents)}
+            onClearSelection={() => setSelectedAccountIds([])}
+            onDeleteSelected={handleMultideleteAccounts}
+            itemLabel="Siswa"
+            showSelectAllCheckbox
+          />
 
           <div className="overflow-x-auto rounded-3xl border border-[#E9D8E0] dark:border-[#442E3B] bg-white dark:bg-[#251A20] shadow-2xs">
             <table className="w-full text-left text-xs">
@@ -592,12 +609,13 @@ export const AdminDashboard: React.FC = () => {
                     <input
                       type="checkbox"
                       aria-label="Pilih Semua Siswa di Halaman Ini"
+                      disabled={paginatedStudents.filter((s) => !isProtectedAccount(s)).length === 0}
                       checked={
-                        paginatedStudents.length > 0 &&
-                        paginatedStudents.every((s) => selectedAccountIds.includes(s.id))
+                        paginatedStudents.filter((s) => !isProtectedAccount(s)).length > 0 &&
+                        paginatedStudents.filter((s) => !isProtectedAccount(s)).every((s) => selectedAccountIds.includes(s.id))
                       }
                       onChange={() => handleSelectAllAccounts(paginatedStudents)}
-                      className="w-4 h-4 rounded text-[#970747] focus:ring-[#970747] border-[#E9D8E0] cursor-pointer"
+                      className="w-4 h-4 rounded text-[#970747] focus:ring-[#970747] border-[#E9D8E0] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                     />
                   </th>
                   <th className="py-3 px-4">Nama Siswa</th>
@@ -676,7 +694,9 @@ export const AdminDashboard: React.FC = () => {
                                 message: `Apakah Anda yakin ingin menghapus akun siswa "${siswa.name}"?`,
                                 confirmLabel: 'Hapus Siswa',
                                 isDestructive: true,
-                                onConfirm: () => deleteUserAccount(siswa.id),
+                                onConfirm: async () => {
+                                  await deleteUserAccount(siswa.id);
+                                },
                               })
                             }
                             className="p-1.5 rounded-lg text-[#756A73] hover:text-[#C43D52] hover:bg-[#FDECEF] dark:hover:bg-[#381B23] transition-colors cursor-pointer"
@@ -746,30 +766,19 @@ export const AdminDashboard: React.FC = () => {
           </div>
 
           {/* Multidelete Action Bar for Guru */}
-          {selectedAccountIds.length > 0 && (
-            <div className="p-3.5 rounded-2xl bg-[#970747] text-white flex items-center justify-between shadow-md animate-in slide-in-from-top-2">
-              <span className="text-xs font-bold">
-                {selectedAccountIds.length} Guru terpilih
-              </span>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => setSelectedAccountIds([])}
-                  className="px-3 py-1.5 rounded-xl bg-white/20 hover:bg-white/30 text-white text-xs font-semibold cursor-pointer transition-colors"
-                >
-                  Batal Pilihan
-                </button>
-                <button
-                  type="button"
-                  onClick={handleMultideleteAccounts}
-                  className="px-4 py-1.5 rounded-xl bg-white text-[#970747] hover:bg-[#F7E5ED] text-xs font-bold flex items-center gap-1.5 shadow-xs cursor-pointer transition-all active:scale-95"
-                >
-                  <Trash2 className="w-3.5 h-3.5 text-[#970747]" />
-                  <span>Hapus yang Dipilih</span>
-                </button>
-              </div>
-            </div>
-          )}
+          <MultideleteBar
+            selectedCount={selectedAccountIds.length}
+            totalSelectableCount={paginatedTeachers.filter((g) => !isProtectedAccount(g)).length}
+            allSelectableSelected={
+              paginatedTeachers.filter((g) => !isProtectedAccount(g)).length > 0 &&
+              paginatedTeachers.filter((g) => !isProtectedAccount(g)).every((g) => selectedAccountIds.includes(g.id))
+            }
+            onToggleSelectAll={() => handleSelectAllAccounts(paginatedTeachers)}
+            onClearSelection={() => setSelectedAccountIds([])}
+            onDeleteSelected={handleMultideleteAccounts}
+            itemLabel="Guru"
+            showSelectAllCheckbox
+          />
 
           <div className="overflow-x-auto rounded-3xl border border-[#E9D8E0] dark:border-[#442E3B] bg-white dark:bg-[#251A20] shadow-2xs">
             <table className="w-full text-left text-xs">
@@ -779,12 +788,13 @@ export const AdminDashboard: React.FC = () => {
                     <input
                       type="checkbox"
                       aria-label="Pilih Semua Guru di Halaman Ini"
+                      disabled={paginatedTeachers.filter((g) => !isProtectedAccount(g)).length === 0}
                       checked={
-                        paginatedTeachers.length > 0 &&
-                        paginatedTeachers.every((g) => selectedAccountIds.includes(g.id))
+                        paginatedTeachers.filter((g) => !isProtectedAccount(g)).length > 0 &&
+                        paginatedTeachers.filter((g) => !isProtectedAccount(g)).every((g) => selectedAccountIds.includes(g.id))
                       }
                       onChange={() => handleSelectAllAccounts(paginatedTeachers)}
-                      className="w-4 h-4 rounded text-[#970747] focus:ring-[#970747] border-[#E9D8E0] cursor-pointer"
+                      className="w-4 h-4 rounded text-[#970747] focus:ring-[#970747] border-[#E9D8E0] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                     />
                   </th>
                   <th className="py-3 px-4">Nama Guru</th>
@@ -855,7 +865,9 @@ export const AdminDashboard: React.FC = () => {
                                 message: `Apakah Anda yakin ingin menghapus akun guru "${guru.name}"?`,
                                 confirmLabel: 'Hapus Guru',
                                 isDestructive: true,
-                                onConfirm: () => deleteUserAccount(guru.id),
+                                onConfirm: async () => {
+                                  await deleteUserAccount(guru.id);
+                                },
                               })
                             }
                             className="p-1.5 rounded-lg text-[#756A73] hover:text-[#C43D52] hover:bg-[#FDECEF] dark:hover:bg-[#381B23] transition-colors cursor-pointer"
@@ -925,30 +937,19 @@ export const AdminDashboard: React.FC = () => {
           </div>
 
           {/* Multidelete Action Bar for Akun */}
-          {selectedAccountIds.length > 0 && (
-            <div className="p-3.5 rounded-2xl bg-[#970747] text-white flex items-center justify-between shadow-md animate-in slide-in-from-top-2">
-              <span className="text-xs font-bold">
-                {selectedAccountIds.length} Akun terpilih
-              </span>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => setSelectedAccountIds([])}
-                  className="px-3 py-1.5 rounded-xl bg-white/20 hover:bg-white/30 text-white text-xs font-semibold cursor-pointer transition-colors"
-                >
-                  Batal Pilihan
-                </button>
-                <button
-                  type="button"
-                  onClick={handleMultideleteAccounts}
-                  className="px-4 py-1.5 rounded-xl bg-white text-[#970747] hover:bg-[#F7E5ED] text-xs font-bold flex items-center gap-1.5 shadow-xs cursor-pointer transition-all active:scale-95"
-                >
-                  <Trash2 className="w-3.5 h-3.5 text-[#970747]" />
-                  <span>Hapus yang Dipilih</span>
-                </button>
-              </div>
-            </div>
-          )}
+          <MultideleteBar
+            selectedCount={selectedAccountIds.length}
+            totalSelectableCount={paginatedAllAccounts.filter((a) => !isProtectedAccount(a)).length}
+            allSelectableSelected={
+              paginatedAllAccounts.filter((a) => !isProtectedAccount(a)).length > 0 &&
+              paginatedAllAccounts.filter((a) => !isProtectedAccount(a)).every((a) => selectedAccountIds.includes(a.id))
+            }
+            onToggleSelectAll={() => handleSelectAllAccounts(paginatedAllAccounts)}
+            onClearSelection={() => setSelectedAccountIds([])}
+            onDeleteSelected={handleMultideleteAccounts}
+            itemLabel="Akun"
+            showSelectAllCheckbox
+          />
 
           <div className="overflow-x-auto rounded-3xl border border-[#E9D8E0] dark:border-[#442E3B] bg-white dark:bg-[#251A20] shadow-2xs">
             <table className="w-full text-left text-xs">
@@ -958,14 +959,15 @@ export const AdminDashboard: React.FC = () => {
                     <input
                       type="checkbox"
                       aria-label="Pilih Semua Akun"
+                      disabled={paginatedAllAccounts.filter((a) => !isProtectedAccount(a)).length === 0}
                       checked={
-                        paginatedAllAccounts.filter((a) => a.id !== currentUser.id && a.id !== 'adm_schoolhub_01' && a.id !== 'usr_admin_001').length > 0 &&
+                        paginatedAllAccounts.filter((a) => !isProtectedAccount(a)).length > 0 &&
                         paginatedAllAccounts
-                          .filter((a) => a.id !== currentUser.id && a.id !== 'adm_schoolhub_01' && a.id !== 'usr_admin_001')
+                          .filter((a) => !isProtectedAccount(a))
                           .every((a) => selectedAccountIds.includes(a.id))
                       }
                       onChange={() => handleSelectAllAccounts(paginatedAllAccounts)}
-                      className="w-4 h-4 rounded text-[#970747] focus:ring-[#970747] border-[#E9D8E0] cursor-pointer"
+                      className="w-4 h-4 rounded text-[#970747] focus:ring-[#970747] border-[#E9D8E0] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                     />
                   </th>
                   <th className="py-3 px-4">Nama & Username</th>
@@ -1052,7 +1054,9 @@ export const AdminDashboard: React.FC = () => {
                                   message: `Apakah Anda yakin ingin menghapus akun "${acc.name}"?`,
                                   confirmLabel: 'Hapus Akun',
                                   isDestructive: true,
-                                  onConfirm: () => deleteUserAccount(acc.id),
+                                  onConfirm: async () => {
+                                    await deleteUserAccount(acc.id);
+                                  },
                                 })
                               }
                               className="p-1.5 rounded-lg text-[#756A73] hover:text-[#C43D52] hover:bg-[#FDECEF] dark:hover:bg-[#381B23] transition-colors cursor-pointer"
@@ -1118,30 +1122,19 @@ export const AdminDashboard: React.FC = () => {
           </div>
 
           {/* Multidelete Action Bar for Tasks */}
-          {selectedTaskIds.length > 0 && (
-            <div className="p-3.5 rounded-2xl bg-[#970747] text-white flex items-center justify-between shadow-md animate-in slide-in-from-top-2">
-              <span className="text-xs font-bold">
-                {selectedTaskIds.length} Tugas terpilih
-              </span>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => setSelectedTaskIds([])}
-                  className="px-3 py-1.5 rounded-xl bg-white/20 hover:bg-white/30 text-white text-xs font-semibold cursor-pointer transition-colors"
-                >
-                  Batal Pilihan
-                </button>
-                <button
-                  type="button"
-                  onClick={handleMultideleteTasks}
-                  className="px-4 py-1.5 rounded-xl bg-white text-[#970747] hover:bg-[#F7E5ED] text-xs font-bold flex items-center gap-1.5 shadow-xs cursor-pointer transition-all active:scale-95"
-                >
-                  <Trash2 className="w-3.5 h-3.5 text-[#970747]" />
-                  <span>Hapus yang Dipilih</span>
-                </button>
-              </div>
-            </div>
-          )}
+          <MultideleteBar
+            selectedCount={selectedTaskIds.length}
+            totalSelectableCount={paginatedTasks.length}
+            allSelectableSelected={
+              paginatedTasks.length > 0 &&
+              paginatedTasks.every((t) => selectedTaskIds.includes(t.id))
+            }
+            onToggleSelectAll={() => handleSelectAllTasks(paginatedTasks)}
+            onClearSelection={() => setSelectedTaskIds([])}
+            onDeleteSelected={handleMultideleteTasks}
+            itemLabel="Tugas"
+            showSelectAllCheckbox
+          />
 
           <div className="overflow-x-auto rounded-3xl border border-[#E9D8E0] dark:border-[#442E3B] bg-white dark:bg-[#251A20] shadow-2xs">
             <table className="w-full text-left text-xs">
@@ -1151,12 +1144,13 @@ export const AdminDashboard: React.FC = () => {
                     <input
                       type="checkbox"
                       aria-label="Pilih Semua Tugas"
+                      disabled={paginatedTasks.length === 0}
                       checked={
                         paginatedTasks.length > 0 &&
                         paginatedTasks.every((t) => selectedTaskIds.includes(t.id))
                       }
                       onChange={() => handleSelectAllTasks(paginatedTasks)}
-                      className="w-4 h-4 rounded text-[#970747] focus:ring-[#970747] border-[#E9D8E0] cursor-pointer"
+                      className="w-4 h-4 rounded text-[#970747] focus:ring-[#970747] border-[#E9D8E0] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                     />
                   </th>
                   <th className="py-3 px-4">Judul Tugas</th>
@@ -1235,7 +1229,18 @@ export const AdminDashboard: React.FC = () => {
                             {task.status === 'completed' ? 'Tuntas' : 'Aktif'}
                           </span>
                         </td>
-                        <td className="py-3.5 px-4 text-right">
+                        <td className="py-3.5 px-4 text-right space-x-1 whitespace-nowrap">
+                          <button
+                            type="button"
+                            onClick={() => setViewingTaskDetail(task)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-[#F7E5ED] hover:bg-[#970747] text-[#970747] hover:text-white dark:bg-[#351C29] dark:text-[#E2568D] dark:hover:bg-[#970747] dark:hover:text-white text-[11px] font-bold transition-colors cursor-pointer"
+                            title="Lihat Tugas & Preview Pengumpulan Siswa"
+                          >
+                            <Eye className="w-3.5 h-3.5" />
+                            <span>
+                              Lihat Tugas ({submissions.filter((s) => s.taskId === task.id).length})
+                            </span>
+                          </button>
                           <button
                             onClick={() =>
                               requestConfirm({
@@ -1243,7 +1248,9 @@ export const AdminDashboard: React.FC = () => {
                                 message: `Apakah Anda yakin ingin menghapus tugas "${task.title}"?`,
                                 confirmLabel: 'Hapus Tugas',
                                 isDestructive: true,
-                                onConfirm: () => deleteTask(task.id),
+                                onConfirm: async () => {
+                                  await deleteTask(task.id);
+                                },
                               })
                             }
                             className="p-1.5 rounded-lg text-[#756A73] hover:text-[#C43D52] hover:bg-[#FDECEF] dark:hover:bg-[#381B23] transition-colors cursor-pointer"
@@ -1669,6 +1676,13 @@ export const AdminDashboard: React.FC = () => {
             </form>
           </div>
         </div>
+      )}
+
+      {viewingTaskDetail && (
+        <TaskSubmissionModal
+          task={viewingTaskDetail}
+          onClose={() => setViewingTaskDetail(null)}
+        />
       )}
     </div>
   );

@@ -24,6 +24,7 @@ import {
 import { useSchoolHub } from '../../context/SchoolHubContext';
 import { StudentGrade, AssessmentType } from '../../types';
 import { Pagination } from '../common/Pagination';
+import { MultideleteBar } from '../common/MultideleteBar';
 
 export const RekapNilaiPage: React.FC = () => {
   const {
@@ -189,15 +190,22 @@ export const RekapNilaiPage: React.FC = () => {
   }, [filteredGrades, currentPage, pageSize]);
 
   // Multi-delete handlers
+  const canModifyGrade = (g: StudentGrade) =>
+    isAdmin ||
+    (isTeacher && (!currentUser.subjectTaught || g.subject.toLowerCase() === currentUser.subjectTaught.toLowerCase()));
+
   const handleToggleSelectGrade = (id: string) => {
+    const target = grades.find((g) => g.id === id);
+    if (!target || !canModifyGrade(target)) return;
     setSelectedGradeIds((prev) =>
       prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
     );
   };
 
   const handleSelectAllOnPage = () => {
-    const pageIds = paginatedGrades.map((g) => g.id);
-    const allSelected = pageIds.length > 0 && pageIds.every((id) => selectedGradeIds.includes(id));
+    const pageIds = paginatedGrades.filter(canModifyGrade).map((g) => g.id);
+    if (pageIds.length === 0) return;
+    const allSelected = pageIds.every((id) => selectedGradeIds.includes(id));
     if (allSelected) {
       setSelectedGradeIds((prev) => prev.filter((id) => !pageIds.includes(id)));
     } else {
@@ -213,11 +221,21 @@ export const RekapNilaiPage: React.FC = () => {
       confirmLabel: `Ya, Hapus (${selectedGradeIds.length} Nilai)`,
       isDestructive: true,
       onConfirm: () => {
-        deleteMultipleGrades(selectedGradeIds);
-        setSelectedGradeIds([]);
+        const ok = deleteMultipleGrades(selectedGradeIds);
+        if (ok) {
+          setSelectedGradeIds([]);
+        }
       },
     });
   };
+
+  React.useEffect(() => {
+    const validIds = new Set(grades.filter(canModifyGrade).map((g) => g.id));
+    setSelectedGradeIds((prev) => {
+      const next = prev.filter((id) => validIds.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [grades, isAdmin, isTeacher, currentUser.subjectTaught]);
 
   const handleDeleteSingle = (grade: StudentGrade) => {
     if (isStudent) return;
@@ -226,7 +244,9 @@ export const RekapNilaiPage: React.FC = () => {
       message: `Apakah Anda yakin ingin menghapus nilai ${grade.assessmentType.toUpperCase()} milik ${grade.studentName}?`,
       confirmLabel: 'Hapus Nilai',
       isDestructive: true,
-      onConfirm: () => deleteStudentGrade(grade.id),
+      onConfirm: () => {
+        deleteStudentGrade(grade.id);
+      },
     });
   };
 
@@ -543,17 +563,6 @@ export const RekapNilaiPage: React.FC = () => {
               </button>
             )}
           </div>
-
-          {/* Multidelete Action Button (Admin / Guru) */}
-          {!isStudent && selectedGradeIds.length > 0 && (
-            <button
-              onClick={handleMultidelete}
-              className="px-4 py-2.5 rounded-2xl bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs shadow-xs flex items-center gap-2 active:scale-95 transition-all cursor-pointer"
-            >
-              <Trash2 className="w-4 h-4" />
-              <span>Hapus yang Dipilih ({selectedGradeIds.length})</span>
-            </button>
-          )}
         </div>
 
         {/* Filter dropdowns row */}
@@ -645,6 +654,23 @@ export const RekapNilaiPage: React.FC = () => {
         </div>
       </div>
 
+      {/* Multidelete Action Bar for Admin / Guru */}
+      {!isStudent && (
+        <MultideleteBar
+          selectedCount={selectedGradeIds.length}
+          totalSelectableCount={paginatedGrades.filter(canModifyGrade).length}
+          allSelectableSelected={
+            paginatedGrades.filter(canModifyGrade).length > 0 &&
+            paginatedGrades.filter(canModifyGrade).every((g) => selectedGradeIds.includes(g.id))
+          }
+          onToggleSelectAll={handleSelectAllOnPage}
+          onClearSelection={() => setSelectedGradeIds([])}
+          onDeleteSelected={handleMultidelete}
+          itemLabel="Nilai"
+          showSelectAllCheckbox
+        />
+      )}
+
       {/* Main Table Container */}
       <div className="bg-white dark:bg-[#251A20] rounded-3xl border border-[#E9D8E0] dark:border-[#442E3B] shadow-2xs overflow-hidden">
         <div className="overflow-x-auto">
@@ -655,12 +681,13 @@ export const RekapNilaiPage: React.FC = () => {
                   <th className="p-3.5 w-10 text-center">
                     <input
                       type="checkbox"
+                      disabled={paginatedGrades.filter(canModifyGrade).length === 0}
                       checked={
-                        paginatedGrades.length > 0 &&
-                        paginatedGrades.every((g) => selectedGradeIds.includes(g.id))
+                        paginatedGrades.filter(canModifyGrade).length > 0 &&
+                        paginatedGrades.filter(canModifyGrade).every((g) => selectedGradeIds.includes(g.id))
                       }
                       onChange={handleSelectAllOnPage}
-                      className="w-4 h-4 rounded text-[#970747] focus:ring-[#970747] border-[#E9D8E0] cursor-pointer"
+                      className="w-4 h-4 rounded text-[#970747] focus:ring-[#970747] border-[#E9D8E0] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                       title="Pilih semua di halaman ini"
                     />
                   </th>

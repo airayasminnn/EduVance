@@ -17,9 +17,11 @@ import {
   MessageSquare,
   RefreshCw,
   Eye,
+  BookOpen,
 } from 'lucide-react';
 import { useSchoolHub } from '../../context/SchoolHubContext';
 import { Task, TaskSubmission } from '../../types';
+import { SubmissionPreviewPanel } from './SubmissionPreviewPanel';
 
 interface TaskSubmissionModalProps {
   task: Task;
@@ -37,10 +39,31 @@ const ALLOWED_EXTENSIONS = [
   '.jpg',
   '.jpeg',
   '.png',
+  '.webp',
+  '.txt',
   '.zip',
 ];
 
 const MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024; // 10MB
+
+const dataUriToBlob = (dataUri: string, fallbackType?: string): Blob | null => {
+  try {
+    const parts = dataUri.split(',');
+    if (parts.length < 2) return null;
+    const header = parts[0];
+    const base64 = parts[1];
+    const mimeMatch = header.match(/data:([^;]+);/i);
+    const mime = mimeMatch ? mimeMatch[1] : fallbackType || 'application/octet-stream';
+    const binary = atob(base64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return new Blob([bytes], { type: mime });
+  } catch {
+    return null;
+  }
+};
 
 export const TaskSubmissionModal: React.FC<TaskSubmissionModalProps> = ({
   task,
@@ -51,6 +74,7 @@ export const TaskSubmissionModal: React.FC<TaskSubmissionModalProps> = ({
     submissions,
     submitTaskWork,
     gradeTaskSubmission,
+    fetchSubmissionFileBlob,
     accounts,
     showToast,
   } = useSchoolHub();
@@ -78,18 +102,21 @@ export const TaskSubmissionModal: React.FC<TaskSubmissionModalProps> = ({
   const [isReSubmitting, setIsReSubmitting] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  // Teacher grading state
+  // Teacher inline list grading state
   const [gradingSubmissionId, setGradingSubmissionId] = useState<string | null>(null);
   const [gradeScore, setGradeScore] = useState<string>('');
   const [teacherFeedback, setTeacherFeedback] = useState<string>('');
 
+  // In-app Preview state
+  const [previewSubmissionId, setPreviewSubmissionId] = useState<string | null>(null);
+  const [downloadingId, setDownloadingId] = useState<string | null>(null);
+
   const deadlineDate = new Date(task.deadline);
   const isPastDeadline = new Date() > deadlineDate;
 
-  // File type icon helper
   const getFileIcon = (fileName: string) => {
     const ext = fileName.slice(fileName.lastIndexOf('.')).toLowerCase();
-    if (['.jpg', '.jpeg', '.png'].includes(ext)) {
+    if (['.jpg', '.jpeg', '.png', '.webp', '.gif'].includes(ext)) {
       return <ImageIcon className="w-6 h-6 text-[#970747]" />;
     }
     if (['.xls', '.xlsx'].includes(ext)) {
@@ -107,6 +134,38 @@ export const TaskSubmissionModal: React.FC<TaskSubmissionModalProps> = ({
     const sizes = ['B', 'KB', 'MB', 'GB'];
     const i = Math.floor(Math.log(bytes) / Math.log(k));
     return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + ' ' + sizes[i];
+  };
+
+  const handleSecureDownload = async (sub: TaskSubmission) => {
+    setDownloadingId(sub.id);
+    try {
+      let blob: Blob | undefined;
+      if (sub.file.dataBase64) {
+        blob = dataUriToBlob(sub.file.dataBase64, sub.file.type) || undefined;
+      }
+      if (!blob) {
+        const res = await fetchSubmissionFileBlob(sub.id, true);
+        if (!res.ok || !res.blob) {
+          showToast(res.message || 'Gagal mengunduh berkas tugas.', 'error');
+          setDownloadingId(null);
+          return;
+        }
+        blob = res.blob;
+      }
+
+      const objectUrl = URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = objectUrl;
+      anchor.download = sub.file.name || 'tugas-siswa';
+      document.body.appendChild(anchor);
+      anchor.click();
+      document.body.removeChild(anchor);
+      setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+    } catch {
+      showToast('Terjadi kesalahan saat mengunduh berkas tugas.', 'error');
+    } finally {
+      setDownloadingId(null);
+    }
   };
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -131,13 +190,11 @@ export const TaskSubmissionModal: React.FC<TaskSubmissionModalProps> = ({
       return;
     }
 
-    // Generate preview URL if image
     let previewUrl: string | undefined;
     if (file.type.startsWith('image/')) {
       previewUrl = URL.createObjectURL(file);
     }
 
-    // Read base64
     const reader = new FileReader();
     reader.onloadend = () => {
       setSelectedFile({
@@ -150,6 +207,9 @@ export const TaskSubmissionModal: React.FC<TaskSubmissionModalProps> = ({
   };
 
   const handleCancelFile = () => {
+    if (selectedFile?.previewUrl) {
+      URL.revokeObjectURL(selectedFile.previewUrl);
+    }
     setSelectedFile(null);
     setUploadError('');
     if (fileInputRef.current) fileInputRef.current.value = '';
@@ -178,6 +238,9 @@ export const TaskSubmissionModal: React.FC<TaskSubmissionModalProps> = ({
 
       setIsSubmitting(false);
       if (res.success) {
+        if (selectedFile.previewUrl) {
+          URL.revokeObjectURL(selectedFile.previewUrl);
+        }
         setSelectedFile(null);
         setIsReSubmitting(false);
       } else {
@@ -189,7 +252,6 @@ export const TaskSubmissionModal: React.FC<TaskSubmissionModalProps> = ({
     }
   };
 
-  // Grading handler for Guru
   const handleStartGrading = (sub: TaskSubmission) => {
     setGradingSubmissionId(sub.id);
     setGradeScore(sub.grade !== undefined ? sub.grade.toString() : '');
@@ -210,7 +272,6 @@ export const TaskSubmissionModal: React.FC<TaskSubmissionModalProps> = ({
     }
   };
 
-  // Students in target grade who haven't submitted yet (for Guru/Admin)
   const targetGradeStudents = accounts.filter(
     (a) =>
       a.role === 'siswa' &&
@@ -224,9 +285,23 @@ export const TaskSubmissionModal: React.FC<TaskSubmissionModalProps> = ({
     (s) => !submittedStudentIds.has(s.id)
   );
 
+  const activePreviewList = canGrade
+    ? taskSubmissions
+    : studentSubmission
+    ? [studentSubmission]
+    : [];
+
+  const isPreviewOpen =
+    Boolean(previewSubmissionId) &&
+    activePreviewList.some((s) => s.id === previewSubmissionId);
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#29212A]/60 backdrop-blur-xs animate-in fade-in duration-150 overflow-y-auto">
-      <div className="bg-white dark:bg-[#251A20] rounded-3xl max-w-3xl w-full shadow-2xl border border-[#E9D8E0] dark:border-[#442E3B] p-6 space-y-6 my-8 max-h-[90vh] flex flex-col transform animate-in zoom-in-95 duration-150">
+      <div
+        className={`bg-white dark:bg-[#251A20] rounded-3xl ${
+          isPreviewOpen ? 'max-w-6xl' : 'max-w-4xl'
+        } w-full shadow-2xl border border-[#E9D8E0] dark:border-[#442E3B] p-6 space-y-6 my-6 max-h-[92vh] flex flex-col transform animate-in zoom-in-95 duration-150 transition-all`}
+      >
         {/* Header */}
         <div className="flex items-start justify-between pb-4 border-b border-[#E9D8E0] dark:border-[#442E3B] shrink-0">
           <div>
@@ -259,68 +334,85 @@ export const TaskSubmissionModal: React.FC<TaskSubmissionModalProps> = ({
         {/* Scrollable Content */}
         <div className="overflow-y-auto space-y-6 pr-1 flex-1">
           {/* Task Info Cards */}
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-            <div className="p-3.5 rounded-2xl bg-[#F7E5ED]/50 dark:bg-[#181115] border border-[#E9D8E0] dark:border-[#442E3B] space-y-1">
-              <span className="text-[10px] font-semibold text-[#756A73] dark:text-[#C5B4BF] flex items-center gap-1">
-                <Clock className="w-3.5 h-3.5 text-[#970747]" /> Batas Waktu
-              </span>
-              <p
-                className={`text-xs font-bold font-mono ${
-                  isPastDeadline
-                    ? 'text-rose-600 dark:text-rose-400'
-                    : 'text-[#29212A] dark:text-[#FCF6F9]'
-                }`}
-              >
-                {deadlineDate.toLocaleString('id-ID')} WIB
-              </p>
-              {isPastDeadline && (
-                <span className="text-[10px] font-bold text-rose-600 dark:text-rose-400 flex items-center gap-1">
-                  <AlertCircle className="w-3 h-3" /> Sudah Melewati Batas
-                </span>
-              )}
-            </div>
+          {!isPreviewOpen && (
+            <>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="p-3.5 rounded-2xl bg-[#F7E5ED]/50 dark:bg-[#181115] border border-[#E9D8E0] dark:border-[#442E3B] space-y-1">
+                  <span className="text-[10px] font-semibold text-[#756A73] dark:text-[#C5B4BF] flex items-center gap-1">
+                    <Clock className="w-3.5 h-3.5 text-[#970747]" /> Batas Waktu
+                  </span>
+                  <p
+                    className={`text-xs font-bold font-mono ${
+                      isPastDeadline
+                        ? 'text-rose-600 dark:text-rose-400'
+                        : 'text-[#29212A] dark:text-[#FCF6F9]'
+                    }`}
+                  >
+                    {deadlineDate.toLocaleString('id-ID')} WIB
+                  </p>
+                  {isPastDeadline && (
+                    <span className="text-[10px] font-bold text-rose-600 dark:text-rose-400 flex items-center gap-1">
+                      <AlertCircle className="w-3 h-3" /> Sudah Melewati Batas
+                    </span>
+                  )}
+                </div>
 
-            <div className="p-3.5 rounded-2xl bg-[#F7E5ED]/50 dark:bg-[#181115] border border-[#E9D8E0] dark:border-[#442E3B] space-y-1">
-              <span className="text-[10px] font-semibold text-[#756A73] dark:text-[#C5B4BF] flex items-center gap-1">
-                <User className="w-3.5 h-3.5 text-[#970747]" /> Guru Pengampu
-              </span>
-              <p className="text-xs font-bold text-[#29212A] dark:text-[#FCF6F9]">
-                {task.creatorName}
-              </p>
-              <span className="text-[10px] text-[#756A73] dark:text-[#C5B4BF]">
-                Target: {task.targetGrade || 'Semua Kelas'}
-              </span>
-            </div>
+                <div className="p-3.5 rounded-2xl bg-[#F7E5ED]/50 dark:bg-[#181115] border border-[#E9D8E0] dark:border-[#442E3B] space-y-1">
+                  <span className="text-[10px] font-semibold text-[#756A73] dark:text-[#C5B4BF] flex items-center gap-1">
+                    <User className="w-3.5 h-3.5 text-[#970747]" /> Guru Pengampu
+                  </span>
+                  <p className="text-xs font-bold text-[#29212A] dark:text-[#FCF6F9]">
+                    {task.creatorName}
+                  </p>
+                  <span className="text-[10px] text-[#756A73] dark:text-[#C5B4BF]">
+                    Target: {task.targetGrade || 'Semua Kelas'}
+                  </span>
+                </div>
 
-            <div className="p-3.5 rounded-2xl bg-[#F7E5ED]/50 dark:bg-[#181115] border border-[#E9D8E0] dark:border-[#442E3B] space-y-1">
-              <span className="text-[10px] font-semibold text-[#756A73] dark:text-[#C5B4BF] flex items-center gap-1">
-                <Calendar className="w-3.5 h-3.5 text-[#970747]" /> Dibuat Pada
-              </span>
-              <p className="text-xs font-bold text-[#29212A] dark:text-[#FCF6F9]">
-                {new Date(task.createdAt).toLocaleDateString('id-ID', {
-                  day: 'numeric',
-                  month: 'short',
-                  year: 'numeric',
-                })}
-              </p>
-              <span className="text-[10px] text-emerald-600 dark:text-emerald-400 font-semibold">
-                Status Tugas: Terbuka
-              </span>
-            </div>
-          </div>
+                <div className="p-3.5 rounded-2xl bg-[#F7E5ED]/50 dark:bg-[#181115] border border-[#E9D8E0] dark:border-[#442E3B] space-y-1">
+                  <span className="text-[10px] font-semibold text-[#756A73] dark:text-[#C5B4BF] flex items-center gap-1">
+                    <Calendar className="w-3.5 h-3.5 text-[#970747]" /> Dibuat Pada
+                  </span>
+                  <p className="text-xs font-bold text-[#29212A] dark:text-[#FCF6F9]">
+                    {new Date(task.createdAt).toLocaleDateString('id-ID', {
+                      day: 'numeric',
+                      month: 'short',
+                      year: 'numeric',
+                    })}
+                  </p>
+                  <span className="text-[10px] text-emerald-600 dark:text-emerald-400 font-semibold">
+                    Status Tugas: Terbuka
+                  </span>
+                </div>
+              </div>
 
-          {/* Task Instructions / Description */}
-          <div className="space-y-2">
-            <h4 className="text-xs font-bold text-[#29212A] dark:text-[#FCF6F9] uppercase tracking-wider">
-              Instruksi & Deskripsi Tugas:
-            </h4>
-            <div className="p-4 rounded-2xl bg-[#FFFFFF] dark:bg-[#181115] border border-[#E9D8E0] dark:border-[#442E3B] text-xs text-[#29212A] dark:text-[#FCF6F9] leading-relaxed whitespace-pre-line shadow-2xs">
-              {task.description || 'Tidak ada deskripsi rinci untuk tugas ini.'}
-            </div>
-          </div>
+              {/* Task Instructions / Description */}
+              <div className="space-y-2">
+                <h4 className="text-xs font-bold text-[#29212A] dark:text-[#FCF6F9] uppercase tracking-wider">
+                  Instruksi & Deskripsi Tugas:
+                </h4>
+                <div className="p-4 rounded-2xl bg-[#FFFFFF] dark:bg-[#181115] border border-[#E9D8E0] dark:border-[#442E3B] text-xs text-[#29212A] dark:text-[#FCF6F9] leading-relaxed whitespace-pre-line shadow-2xs">
+                  {task.description || 'Tidak ada deskripsi rinci untuk tugas ini.'}
+                </div>
+              </div>
+            </>
+          )}
+
+          {/* ================= INLINE DOCUMENT PREVIEW PANEL ================= */}
+          {isPreviewOpen && previewSubmissionId && (
+            <SubmissionPreviewPanel
+              task={task}
+              submissions={activePreviewList}
+              selectedSubmissionId={previewSubmissionId}
+              onSelectSubmission={(id) => setPreviewSubmissionId(id)}
+              onClose={() => setPreviewSubmissionId(null)}
+              canGrade={canGrade}
+              onDownloadSubmission={handleSecureDownload}
+            />
+          )}
 
           {/* ================= SISWA VIEW: UPLOAD & SUBMISSION STATUS ================= */}
-          {isStudent && (
+          {isStudent && !isPreviewOpen && (
             <div className="space-y-4 pt-4 border-t border-[#E9D8E0] dark:border-[#442E3B]">
               <div className="flex items-center justify-between">
                 <h3 className="text-sm font-bold text-[#29212A] dark:text-[#FCF6F9] flex items-center gap-2">
@@ -354,7 +446,7 @@ export const TaskSubmissionModal: React.FC<TaskSubmissionModalProps> = ({
               {/* Already Submitted Card */}
               {studentSubmission && !isReSubmitting && (
                 <div className="p-4 rounded-2xl bg-[#F7E5ED]/40 dark:bg-[#181115] border border-[#E9D8E0] dark:border-[#442E3B] space-y-4">
-                  <div className="flex items-start justify-between">
+                  <div className="flex flex-wrap items-start justify-between gap-3">
                     <div className="flex items-center gap-3">
                       <div className="p-3 rounded-xl bg-white dark:bg-[#251A20] border border-[#E9D8E0] dark:border-[#442E3B]">
                         {getFileIcon(studentSubmission.file.name)}
@@ -369,16 +461,34 @@ export const TaskSubmissionModal: React.FC<TaskSubmissionModalProps> = ({
                         </p>
                       </div>
                     </div>
-                    {studentSubmission.file.dataBase64 && (
-                      <a
-                        href={studentSubmission.file.dataBase64}
-                        download={studentSubmission.file.name}
-                        className="p-2 rounded-xl bg-white dark:bg-[#251A20] text-[#970747] hover:bg-[#F7E5ED] dark:hover:bg-[#351C29] border border-[#E9D8E0] dark:border-[#442E3B] text-xs font-semibold flex items-center gap-1 transition-colors"
-                        title="Unduh File"
-                      >
-                        <Download className="w-4 h-4" />
-                      </a>
-                    )}
+
+                    <div className="flex items-center gap-2">
+                      {(studentSubmission.file.hasFile || studentSubmission.file.dataBase64) && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => setPreviewSubmissionId(studentSubmission.id)}
+                            className="px-3 py-2 rounded-xl bg-[#970747] hover:bg-[#7D063B] text-white text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer"
+                          >
+                            <Eye className="w-3.5 h-3.5" /> Lihat Tugas
+                          </button>
+                          <button
+                            type="button"
+                            disabled={downloadingId === studentSubmission.id}
+                            onClick={() => handleSecureDownload(studentSubmission)}
+                            className="px-3 py-2 rounded-xl bg-white dark:bg-[#251A20] text-[#970747] hover:bg-[#F7E5ED] dark:hover:bg-[#351C29] border border-[#E9D8E0] dark:border-[#442E3B] text-xs font-semibold flex items-center gap-1 transition-colors disabled:opacity-60 cursor-pointer"
+                            title="Unduh File"
+                          >
+                            {downloadingId === studentSubmission.id ? (
+                              <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <Download className="w-3.5 h-3.5" />
+                            )}
+                            Unduh
+                          </button>
+                        </>
+                      )}
+                    </div>
                   </div>
 
                   {studentSubmission.notes && (
@@ -441,7 +551,7 @@ export const TaskSubmissionModal: React.FC<TaskSubmissionModalProps> = ({
                         type="button"
                         onClick={() => {
                           setIsReSubmitting(false);
-                          setSelectedFile(null);
+                          handleCancelFile();
                         }}
                         className="text-amber-900 dark:text-amber-200 underline text-xs cursor-pointer ml-2"
                       >
@@ -450,7 +560,6 @@ export const TaskSubmissionModal: React.FC<TaskSubmissionModalProps> = ({
                     </div>
                   )}
 
-                  {/* File Upload Drop Area */}
                   <div>
                     <label className="block text-xs font-bold text-[#29212A] dark:text-[#FCF6F9] mb-1.5">
                       Pilih Berkas Tugas (Maksimal 10MB)
@@ -476,11 +585,10 @@ export const TaskSubmissionModal: React.FC<TaskSubmissionModalProps> = ({
                           Klik untuk memilih berkas dari perangkat Anda
                         </span>
                         <span className="mt-1 text-[11px] text-[#756A73] dark:text-[#C5B4BF]">
-                          Format yang didukung: PDF, DOCX, PPTX, XLSX, JPG, PNG, ZIP
+                          Format yang didukung: PDF, DOCX, PPTX, XLSX, JPG, PNG, WEBP, TXT, ZIP
                         </span>
                       </label>
                     ) : (
-                      /* Selected File Preview Box */
                       <div className="p-4 rounded-2xl bg-[#F7E5ED]/40 dark:bg-[#251A20] border border-[#E9D8E0] dark:border-[#442E3B] space-y-3">
                         <div className="flex items-center justify-between">
                           <div className="flex items-center gap-3">
@@ -514,7 +622,6 @@ export const TaskSubmissionModal: React.FC<TaskSubmissionModalProps> = ({
                           </div>
                         </div>
 
-                        {/* Image Preview thumbnail if image */}
                         {selectedFile.previewUrl && (
                           <div className="mt-2 rounded-xl overflow-hidden border border-[#E9D8E0] dark:border-[#442E3B] max-h-48 w-full bg-black/5 flex items-center justify-center">
                             <img
@@ -528,7 +635,6 @@ export const TaskSubmissionModal: React.FC<TaskSubmissionModalProps> = ({
                     )}
                   </div>
 
-                  {/* Student Notes */}
                   <div>
                     <label className="block text-xs font-bold text-[#29212A] dark:text-[#FCF6F9] mb-1.5">
                       Catatan Tambahan untuk Guru (Opsional)
@@ -549,7 +655,6 @@ export const TaskSubmissionModal: React.FC<TaskSubmissionModalProps> = ({
                     </div>
                   )}
 
-                  {/* Submit Action */}
                   <div className="flex items-center justify-end gap-3 pt-2">
                     <button
                       type="button"
@@ -575,16 +680,16 @@ export const TaskSubmissionModal: React.FC<TaskSubmissionModalProps> = ({
             </div>
           )}
 
-          {/* ================= GURU & ADMIN VIEW: SUBMISSION LIST & GRADING ================= */}
-          {canGrade && (
+          {/* ================= GURU & ADMIN VIEW: SUBMISSION LIST & PREVIEW ================= */}
+          {canGrade && !isPreviewOpen && (
             <div className="space-y-4 pt-4 border-t border-[#E9D8E0] dark:border-[#442E3B]">
-              <div className="flex items-center justify-between">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h3 className="text-sm font-bold text-[#29212A] dark:text-[#FCF6F9] flex items-center gap-2">
                     <FileText className="w-4 h-4 text-[#970747]" /> Pengumpulan Tugas Siswa
                   </h3>
                   <p className="text-xs text-[#756A73] dark:text-[#C5B4BF]">
-                    {taskSubmissions.length} dari {targetGradeStudents.length} siswa telah mengumpulkan
+                    {taskSubmissions.length} dari {targetGradeStudents.length} siswa telah mengumpulkan • Klik <strong>Lihat Tugas</strong> untuk pratinjau langsung tanpa mengunduh
                   </p>
                 </div>
                 <div className="flex items-center gap-2 text-xs font-semibold">
@@ -597,7 +702,6 @@ export const TaskSubmissionModal: React.FC<TaskSubmissionModalProps> = ({
                 </div>
               </div>
 
-              {/* Submissions Table / Cards */}
               <div className="space-y-3">
                 {taskSubmissions.length === 0 ? (
                   <div className="p-8 text-center rounded-2xl bg-[#F7E5ED]/30 dark:bg-[#181115] border border-[#E9D8E0] dark:border-[#442E3B] text-xs text-[#756A73] dark:text-[#C5B4BF]">
@@ -606,32 +710,53 @@ export const TaskSubmissionModal: React.FC<TaskSubmissionModalProps> = ({
                 ) : (
                   taskSubmissions.map((sub) => {
                     const isBeingGraded = gradingSubmissionId === sub.id;
+                    const canAccessFile = sub.file.hasFile !== false || Boolean(sub.file.dataBase64);
+                    const statusText =
+                      sub.status === 'graded'
+                        ? 'Sudah Dinilai'
+                        : sub.status === 'late'
+                        ? 'Terlambat'
+                        : 'Tepat Waktu';
+
                     return (
                       <div
                         key={sub.id}
                         className="p-4 rounded-2xl bg-[#FFFFFF] dark:bg-[#181115] border border-[#E9D8E0] dark:border-[#442E3B] space-y-3 shadow-2xs"
                       >
                         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                          <div>
-                            <div className="flex items-center gap-2">
+                          <div className="space-y-1">
+                            <div className="flex flex-wrap items-center gap-2">
                               <span className="text-xs font-bold text-[#29212A] dark:text-[#FCF6F9]">
                                 {sub.studentName}
                               </span>
-                              <span className="text-[10px] px-2 py-0.5 rounded-md bg-[#F7E5ED] dark:bg-[#351C29] text-[#970747] dark:text-[#E2568D] font-mono">
+                              <span className="text-[10px] px-2 py-0.5 rounded-md bg-[#F7E5ED] dark:bg-[#351C29] text-[#970747] dark:text-[#E2568D] font-mono font-bold">
                                 {sub.studentGrade}
                               </span>
-                              {sub.status === 'late' && (
-                                <span className="text-[10px] px-2 py-0.5 rounded-md bg-rose-100 text-rose-700 dark:bg-rose-950/40 dark:text-rose-400 font-bold">
-                                  Terlambat
-                                </span>
-                              )}
+                              <span
+                                className={`text-[10px] px-2 py-0.5 rounded-md font-bold ${
+                                  sub.status === 'late'
+                                    ? 'bg-rose-100 text-rose-700 dark:bg-rose-950/40 dark:text-rose-400'
+                                    : sub.status === 'graded'
+                                    ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300'
+                                    : 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300'
+                                }`}
+                              >
+                                {statusText}
+                              </span>
                             </div>
-                            <p className="text-[11px] text-[#756A73] dark:text-[#C5B4BF] mt-0.5">
-                              Dikumpulkan: {new Date(sub.submittedAt).toLocaleString('id-ID')} WIB
-                            </p>
+
+                            <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-[#756A73] dark:text-[#C5B4BF]">
+                              <span className="inline-flex items-center gap-1 font-medium text-[#29212A] dark:text-[#FCF6F9]">
+                                <BookOpen className="w-3 h-3 text-[#970747]" />
+                                {task.title} • {task.subject}
+                              </span>
+                              <span>
+                                Dikumpulkan: {new Date(sub.submittedAt).toLocaleString('id-ID')} WIB
+                              </span>
+                            </div>
                           </div>
 
-                          <div className="flex items-center gap-2">
+                          <div className="flex flex-wrap items-center gap-2">
                             {sub.grade !== undefined ? (
                               <span className="px-3 py-1 rounded-xl bg-emerald-100 text-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-400 font-bold text-xs">
                                 Nilai: {sub.grade}/100
@@ -645,29 +770,45 @@ export const TaskSubmissionModal: React.FC<TaskSubmissionModalProps> = ({
                             <button
                               type="button"
                               onClick={() => handleStartGrading(sub)}
-                              className="px-3 py-1.5 rounded-xl bg-[#970747] hover:bg-[#7D063B] text-white text-xs font-bold transition-colors cursor-pointer"
+                              className="px-3 py-1.5 rounded-xl border border-[#E9D8E0] dark:border-[#442E3B] hover:border-[#970747] text-[#29212A] dark:text-[#FCF6F9] text-xs font-bold transition-colors cursor-pointer"
                             >
                               {sub.grade !== undefined ? 'Edit Nilai' : 'Beri Nilai'}
                             </button>
                           </div>
                         </div>
 
-                        {/* File Details & Download */}
-                        <div className="flex items-center justify-between p-2.5 rounded-xl bg-[#F7E5ED]/30 dark:bg-[#251A20] border border-[#E9D8E0] dark:border-[#442E3B] text-xs">
-                          <div className="flex items-center gap-2">
+                        {/* File Details + Inline Preview ("Lihat Tugas") + Optional Download */}
+                        <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-xl bg-[#F7E5ED]/30 dark:bg-[#251A20] border border-[#E9D8E0] dark:border-[#442E3B] text-xs">
+                          <div className="flex items-center gap-2 min-w-0">
                             {getFileIcon(sub.file.name)}
                             <span className="font-semibold text-[#29212A] dark:text-[#FCF6F9] break-all">
                               {sub.file.name} ({formatFileSize(sub.file.size)})
                             </span>
                           </div>
-                          {sub.file.dataBase64 && (
-                            <a
-                              href={sub.file.dataBase64}
-                              download={sub.file.name}
-                              className="px-2.5 py-1 rounded-lg bg-white dark:bg-[#181115] text-[#970747] hover:bg-[#F7E5ED] border border-[#E9D8E0] dark:border-[#442E3B] text-xs font-semibold flex items-center gap-1"
-                            >
-                              <Download className="w-3.5 h-3.5" /> Unduh
-                            </a>
+                          {canAccessFile && (
+                            <div className="flex items-center gap-2 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => setPreviewSubmissionId(sub.id)}
+                                className="px-3 py-1.5 rounded-lg bg-[#970747] hover:bg-[#7D063B] text-white text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer"
+                              >
+                                <Eye className="w-3.5 h-3.5" /> Lihat Tugas
+                              </button>
+                              <button
+                                type="button"
+                                disabled={downloadingId === sub.id}
+                                onClick={() => handleSecureDownload(sub)}
+                                className="px-2.5 py-1.5 rounded-lg bg-white dark:bg-[#181115] text-[#970747] hover:bg-[#F7E5ED] border border-[#E9D8E0] dark:border-[#442E3B] text-xs font-semibold flex items-center gap-1 disabled:opacity-60 cursor-pointer"
+                                title="Unduh file (opsional)"
+                              >
+                                {downloadingId === sub.id ? (
+                                  <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                                ) : (
+                                  <Download className="w-3.5 h-3.5" />
+                                )}
+                                Unduh
+                              </button>
+                            </div>
                           )}
                         </div>
 
@@ -677,14 +818,12 @@ export const TaskSubmissionModal: React.FC<TaskSubmissionModalProps> = ({
                           </p>
                         )}
 
-                        {/* Teacher Feedback Display */}
                         {sub.feedback && !isBeingGraded && (
                           <div className="p-2.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/20 border border-emerald-200 dark:border-emerald-800 text-xs text-emerald-800 dark:text-emerald-300">
                             <strong>Feedback Guru:</strong> {sub.feedback}
                           </div>
                         )}
 
-                        {/* Inline Grading Form */}
                         {isBeingGraded && (
                           <div className="p-3.5 rounded-xl bg-amber-50/60 dark:bg-amber-950/20 border border-amber-200 dark:border-amber-800 space-y-3">
                             <h5 className="text-xs font-bold text-[#29212A] dark:text-[#FCF6F9] flex items-center gap-1.5">
@@ -722,7 +861,7 @@ export const TaskSubmissionModal: React.FC<TaskSubmissionModalProps> = ({
                               <button
                                 type="button"
                                 onClick={() => setGradingSubmissionId(null)}
-                                className="px-3 py-1.5 rounded-xl text-xs font-semibold text-[#756A73] hover:bg-black/5 dark:hover:bg-white/5"
+                                className="px-3 py-1.5 rounded-xl text-xs font-semibold text-[#756A73] hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer"
                               >
                                 Batal
                               </button>
@@ -742,7 +881,6 @@ export const TaskSubmissionModal: React.FC<TaskSubmissionModalProps> = ({
                 )}
               </div>
 
-              {/* Unsubmitted Students Section */}
               {unsubmittedStudents.length > 0 && (
                 <div className="mt-4 pt-3 border-t border-[#E9D8E0] dark:border-[#442E3B]">
                   <h4 className="text-xs font-bold text-[#756A73] dark:text-[#C5B4BF] mb-2">
@@ -765,7 +903,18 @@ export const TaskSubmissionModal: React.FC<TaskSubmissionModalProps> = ({
         </div>
 
         {/* Modal Footer */}
-        <div className="flex items-center justify-end pt-3 border-t border-[#E9D8E0] dark:border-[#442E3B] shrink-0">
+        <div className="flex items-center justify-between pt-3 border-t border-[#E9D8E0] dark:border-[#442E3B] shrink-0">
+          {isPreviewOpen ? (
+            <button
+              type="button"
+              onClick={() => setPreviewSubmissionId(null)}
+              className="px-4 py-2 rounded-xl border border-[#E9D8E0] dark:border-[#442E3B] text-xs font-bold text-[#29212A] dark:text-[#FCF6F9] hover:border-[#970747] transition-colors cursor-pointer"
+            >
+              Kembali ke Daftar Pengumpulan
+            </button>
+          ) : (
+            <div />
+          )}
           <button
             type="button"
             onClick={onClose}

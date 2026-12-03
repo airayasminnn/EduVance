@@ -16,6 +16,7 @@ import {
 import { useSchoolHub } from '../../context/SchoolHubContext';
 import { ScheduleItem, DayOfWeek } from '../../types';
 import { ScheduleModal } from './ScheduleModal';
+import { MultideleteBar } from '../common/MultideleteBar';
 import {
   ALLOWED_WEEKDAYS,
   isWeekendDay,
@@ -31,6 +32,7 @@ export const SchedulePage: React.FC = () => {
     addSchedule,
     updateSchedule,
     deleteSchedule,
+    deleteMultipleSchedules,
     requestConfirm,
   } = useSchoolHub();
 
@@ -49,6 +51,7 @@ export const SchedulePage: React.FC = () => {
   const [gradeFilter, setGradeFilter] = useState<string>(isStudent ? studentGrade : 'all');
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingSchedule, setEditingSchedule] = useState<ScheduleItem | null>(null);
+  const [selectedScheduleIds, setSelectedScheduleIds] = useState<string[]>([]);
 
   // Filter schedules strictly based on role and class
   const classFilteredSchedules = schedules.filter((s) => {
@@ -98,11 +101,60 @@ export const SchedulePage: React.FC = () => {
       message: `Apakah Anda yakin ingin menghapus jadwal "${schedule.subject}" pada hari ${schedule.day}?`,
       confirmLabel: 'Hapus Jadwal',
       isDestructive: true,
-      onConfirm: () => {
-        void deleteSchedule(schedule.id);
+      onConfirm: async () => {
+        await deleteSchedule(schedule.id);
       },
     });
   };
+
+  const visibleSchedulesForSelection = viewMode === 'day' ? dailySchedules : weekdaySchedules;
+  const selectableVisibleSchedules = visibleSchedulesForSelection.filter((s) =>
+    checkCanManageSchedule(currentUser, s)
+  );
+
+  const handleToggleSelectSchedule = (sch: ScheduleItem) => {
+    if (!checkCanManageSchedule(currentUser, sch)) return;
+    setSelectedScheduleIds((prev) =>
+      prev.includes(sch.id) ? prev.filter((id) => id !== sch.id) : [...prev, sch.id]
+    );
+  };
+
+  const handleSelectAllVisibleSchedules = () => {
+    const selectableIds = selectableVisibleSchedules.map((s) => s.id);
+    if (selectableIds.length === 0) return;
+    const allSelected = selectableIds.every((id) => selectedScheduleIds.includes(id));
+    if (allSelected) {
+      setSelectedScheduleIds((prev) => prev.filter((id) => !selectableIds.includes(id)));
+    } else {
+      setSelectedScheduleIds((prev) => Array.from(new Set([...prev, ...selectableIds])));
+    }
+  };
+
+  const handleMultideleteSchedules = () => {
+    if (!canCreateSchedule || selectedScheduleIds.length === 0) return;
+    requestConfirm({
+      title: 'Hapus Banyak Jadwal Pelajaran',
+      message: `Apakah Anda yakin ingin menghapus ${selectedScheduleIds.length} jadwal pelajaran yang dipilih secara permanen?`,
+      confirmLabel: `Ya, Hapus (${selectedScheduleIds.length} Jadwal)`,
+      isDestructive: true,
+      onConfirm: async () => {
+        const ok = await deleteMultipleSchedules(selectedScheduleIds);
+        if (ok) {
+          setSelectedScheduleIds([]);
+        }
+      },
+    });
+  };
+
+  React.useEffect(() => {
+    const validOwned = new Set(
+      schedules.filter((s) => checkCanManageSchedule(currentUser, s)).map((s) => s.id)
+    );
+    setSelectedScheduleIds((prev) => {
+      const next = prev.filter((id) => validOwned.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [schedules, currentUser]);
 
   const getColorClasses = (color: string) => {
     switch (color) {
@@ -340,6 +392,23 @@ export const SchedulePage: React.FC = () => {
         })}
       </div>
 
+      {/* Multidelete Bar for Guru & Admin */}
+      {canCreateSchedule && (
+        <MultideleteBar
+          selectedCount={selectedScheduleIds.length}
+          totalSelectableCount={selectableVisibleSchedules.length}
+          allSelectableSelected={
+            selectableVisibleSchedules.length > 0 &&
+            selectableVisibleSchedules.every((s) => selectedScheduleIds.includes(s.id))
+          }
+          onToggleSelectAll={handleSelectAllVisibleSchedules}
+          onClearSelection={() => setSelectedScheduleIds([])}
+          onDeleteSelected={handleMultideleteSchedules}
+          itemLabel="Jadwal"
+          showSelectAllCheckbox
+        />
+      )}
+
       {/* View Mode: Harian (Day Timeline / List) */}
       {viewMode === 'day' && (
         <div className="space-y-4">
@@ -386,11 +455,22 @@ export const SchedulePage: React.FC = () => {
                     className="p-5 rounded-3xl bg-white dark:bg-[#251A20] border border-[#E9D8E0] dark:border-[#442E3B] shadow-2xs hover:shadow-md transition-all flex flex-col justify-between space-y-4 group relative border-l-4 border-l-[#970747]"
                   >
                     {/* Time & Badges */}
-                    <div className="flex items-center justify-between">
-                      <span className="text-xs font-mono font-bold text-[#970747] dark:text-[#E2568D] bg-[#F7E5ED] dark:bg-[#351C29] px-2.5 py-1 rounded-xl flex items-center gap-1.5">
-                        <Clock className="w-3.5 h-3.5" />
-                        {sch.startTime} - {sch.endTime} WIB
-                      </span>
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        {canManageThis && (
+                          <input
+                            type="checkbox"
+                            checked={selectedScheduleIds.includes(sch.id)}
+                            onChange={() => handleToggleSelectSchedule(sch)}
+                            className="w-4 h-4 rounded text-[#970747] focus:ring-[#970747] border-[#E9D8E0] cursor-pointer"
+                            title="Pilih jadwal untuk dihapus massal"
+                          />
+                        )}
+                        <span className="text-xs font-mono font-bold text-[#970747] dark:text-[#E2568D] bg-[#F7E5ED] dark:bg-[#351C29] px-2.5 py-1 rounded-xl flex items-center gap-1.5">
+                          <Clock className="w-3.5 h-3.5" />
+                          {sch.startTime} - {sch.endTime} WIB
+                        </span>
+                      </div>
 
                       <div className="flex items-center gap-1.5">
                         <span className="text-[10px] font-bold px-2 py-0.5 rounded-md bg-[#F7E5ED]/80 dark:bg-[#181115] text-[#970747] dark:text-[#E2568D] border border-[#E9D8E0] dark:border-[#442E3B]">
@@ -507,9 +587,20 @@ export const SchedulePage: React.FC = () => {
                             className="p-3 rounded-2xl bg-[#FFFFFF] dark:bg-[#181115] border border-[#E9D8E0] dark:border-[#442E3B] space-y-1.5 hover:border-[#970747] transition-colors group"
                           >
                             <div className="flex items-center justify-between text-[11px] gap-1">
-                              <span className="font-mono font-bold text-[#970747] dark:text-[#E2568D] bg-[#F7E5ED] dark:bg-[#351C29] px-2 py-0.5 rounded-md">
-                                {item.startTime} - {item.endTime}
-                              </span>
+                              <div className="flex items-center gap-1.5">
+                                {canManageThis && (
+                                  <input
+                                    type="checkbox"
+                                    checked={selectedScheduleIds.includes(item.id)}
+                                    onChange={() => handleToggleSelectSchedule(item)}
+                                    className="w-3.5 h-3.5 rounded text-[#970747] focus:ring-[#970747] border-[#E9D8E0] cursor-pointer"
+                                    title="Pilih jadwal"
+                                  />
+                                )}
+                                <span className="font-mono font-bold text-[#970747] dark:text-[#E2568D] bg-[#F7E5ED] dark:bg-[#351C29] px-2 py-0.5 rounded-md">
+                                  {item.startTime} - {item.endTime}
+                                </span>
+                              </div>
                               {canManageThis && (
                                 <div className="flex items-center gap-0.5 opacity-70 group-hover:opacity-100">
                                   <button

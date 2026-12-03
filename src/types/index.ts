@@ -165,6 +165,7 @@ export interface TaskSubmission {
     name: string;
     size: number;
     type: string;
+    hasFile?: boolean;
     dataBase64?: string;
   };
   notes?: string;

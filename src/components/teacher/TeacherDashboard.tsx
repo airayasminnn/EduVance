@@ -16,6 +16,7 @@ import {
 import { useSchoolHub } from '../../context/SchoolHubContext';
 import { StatCard } from '../common/StatCard';
 import { Pagination } from '../common/Pagination';
+import { MultideleteBar } from '../common/MultideleteBar';
 import { Task } from '../../types';
 import { TaskModal } from '../tasks/TaskModal';
 import { TaskSubmissionModal } from '../tasks/TaskSubmissionModal';
@@ -26,6 +27,7 @@ export const TeacherDashboard: React.FC = () => {
     activePage,
     setActivePage,
     tasks,
+    submissions,
     accounts,
     activityLogs,
     addTask,
@@ -55,6 +57,8 @@ export const TeacherDashboard: React.FC = () => {
   };
 
   const handleToggleSelectTask = (id: string) => {
+    const task = tasks.find((t) => t.id === id);
+    if (!task || !canOwnTask(task)) return;
     setSelectedTaskIds((prev) =>
       prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
     );
@@ -64,7 +68,8 @@ export const TeacherDashboard: React.FC = () => {
 
   const handleSelectAllTasks = (currentPageTasks: Task[]) => {
     const selectable = currentPageTasks.filter(canOwnTask).map((t) => t.id);
-    const allSelected = selectable.length > 0 && selectable.every((id) => selectedTaskIds.includes(id));
+    if (selectable.length === 0) return;
+    const allSelected = selectable.every((id) => selectedTaskIds.includes(id));
     if (allSelected) {
       setSelectedTaskIds((prev) => prev.filter((id) => !selectable.includes(id)));
     } else {
@@ -80,11 +85,21 @@ export const TeacherDashboard: React.FC = () => {
       confirmLabel: `Ya, Hapus (${selectedTaskIds.length} Tugas)`,
       isDestructive: true,
       onConfirm: async () => {
-        await deleteMultipleTasks(selectedTaskIds);
-        setSelectedTaskIds([]);
+        const ok = await deleteMultipleTasks(selectedTaskIds);
+        if (ok) {
+          setSelectedTaskIds([]);
+        }
       },
     });
   };
+
+  React.useEffect(() => {
+    const existingIds = new Set(tasks.filter(canOwnTask).map((t) => t.id));
+    setSelectedTaskIds((prev) => {
+      const next = prev.filter((id) => existingIds.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [tasks, currentUser.id, currentUser.role]);
 
   // Sync with activePage
   React.useEffect(() => {
@@ -377,30 +392,19 @@ export const TeacherDashboard: React.FC = () => {
           </div>
 
           {/* Multidelete Action Bar for Teacher */}
-          {selectedTaskIds.length > 0 && (
-            <div className="p-3.5 rounded-2xl bg-[#970747] text-white flex items-center justify-between shadow-md animate-in slide-in-from-top-2">
-              <span className="text-xs font-bold">
-                {selectedTaskIds.length} Tugas terpilih
-              </span>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => setSelectedTaskIds([])}
-                  className="px-3 py-1.5 rounded-xl bg-white/20 hover:bg-white/30 text-white text-xs font-semibold cursor-pointer transition-colors"
-                >
-                  Batal Pilihan
-                </button>
-                <button
-                  type="button"
-                  onClick={handleMultideleteTasks}
-                  className="px-4 py-1.5 rounded-xl bg-white text-[#970747] hover:bg-[#F7E5ED] text-xs font-bold flex items-center gap-1.5 shadow-xs cursor-pointer transition-all active:scale-95"
-                >
-                  <Trash2 className="w-3.5 h-3.5 text-[#970747]" />
-                  <span>Hapus yang Dipilih</span>
-                </button>
-              </div>
-            </div>
-          )}
+          <MultideleteBar
+            selectedCount={selectedTaskIds.length}
+            totalSelectableCount={paginatedTasks.filter(canOwnTask).length}
+            allSelectableSelected={
+              paginatedTasks.filter(canOwnTask).length > 0 &&
+              paginatedTasks.filter(canOwnTask).every((t) => selectedTaskIds.includes(t.id))
+            }
+            onToggleSelectAll={() => handleSelectAllTasks(paginatedTasks)}
+            onClearSelection={() => setSelectedTaskIds([])}
+            onDeleteSelected={handleMultideleteTasks}
+            itemLabel="Tugas"
+            showSelectAllCheckbox
+          />
 
           <div className="overflow-x-auto rounded-3xl border border-[#E9D8E0] dark:border-[#442E3B] bg-white dark:bg-[#251A20] shadow-2xs">
             <table className="w-full text-left text-xs">
@@ -410,12 +414,13 @@ export const TeacherDashboard: React.FC = () => {
                     <input
                       type="checkbox"
                       aria-label="Pilih Semua Tugas"
+                      disabled={paginatedTasks.filter(canOwnTask).length === 0}
                       checked={
-                        paginatedTasks.length > 0 &&
-                        paginatedTasks.every((t) => selectedTaskIds.includes(t.id))
+                        paginatedTasks.filter(canOwnTask).length > 0 &&
+                        paginatedTasks.filter(canOwnTask).every((t) => selectedTaskIds.includes(t.id))
                       }
                       onChange={() => handleSelectAllTasks(paginatedTasks)}
-                      className="w-4 h-4 rounded text-[#970747] focus:ring-[#970747] border-[#E9D8E0] cursor-pointer"
+                      className="w-4 h-4 rounded text-[#970747] focus:ring-[#970747] border-[#E9D8E0] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                     />
                   </th>
                   <th className="py-3 px-4">Judul Tugas</th>
@@ -502,13 +507,16 @@ export const TeacherDashboard: React.FC = () => {
                             {completedCount} / {accounts.filter((a) => a.role === 'siswa').length} Siswa
                           </span>
                         </td>
-                        <td className="py-3.5 px-4 text-right space-x-1">
+                        <td className="py-3.5 px-4 text-right space-x-1 whitespace-nowrap">
                           <button
                             onClick={() => setViewingTaskDetail(task)}
-                            className="p-1.5 rounded-lg text-[#756A73] hover:text-[#29212A] hover:bg-[#F7E5ED]/50 dark:hover:bg-[#181115] transition-colors cursor-pointer"
-                            title="Lihat Detail & Pengumpulan Siswa"
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-[#F7E5ED] hover:bg-[#970747] text-[#970747] hover:text-white dark:bg-[#351C29] dark:text-[#E2568D] dark:hover:bg-[#970747] dark:hover:text-white text-[11px] font-bold transition-colors cursor-pointer"
+                            title="Lihat Detail & Preview Pengumpulan Siswa"
                           >
-                            <Eye className="w-4 h-4" />
+                            <Eye className="w-3.5 h-3.5" />
+                            <span>
+                              Lihat Tugas ({submissions.filter((s) => s.taskId === task.id).length})
+                            </span>
                           </button>
                           {canOwnTask(task) && (
                             <>

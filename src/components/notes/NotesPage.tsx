@@ -20,6 +20,7 @@ import { useSchoolHub } from '../../context/SchoolHubContext';
 import { Note, NoteCategory } from '../../types';
 import { NoteModal } from './NoteModal';
 import { Pagination } from '../common/Pagination';
+import { MultideleteBar } from '../common/MultideleteBar';
 
 export const NotesPage: React.FC = () => {
   const {
@@ -66,15 +67,21 @@ export const NotesPage: React.FC = () => {
     setSelectedNoteIds([]);
   };
 
+  const canModifyNote = (note: Note) =>
+    currentUser.role === 'admin' || note.authorId === currentUser.id;
+
   const handleToggleSelectNote = (id: string) => {
+    const target = notes.find((n) => n.id === id);
+    if (!target || !canModifyNote(target)) return;
     setSelectedNoteIds((prev) =>
       prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
     );
   };
 
   const handleSelectAllNotes = (pageNotes: Note[]) => {
-    const selectable = pageNotes.map((n) => n.id);
-    const allSelected = selectable.length > 0 && selectable.every((id) => selectedNoteIds.includes(id));
+    const selectable = pageNotes.filter(canModifyNote).map((n) => n.id);
+    if (selectable.length === 0) return;
+    const allSelected = selectable.every((id) => selectedNoteIds.includes(id));
     if (allSelected) {
       setSelectedNoteIds((prev) => prev.filter((id) => !selectable.includes(id)));
     } else {
@@ -90,14 +97,24 @@ export const NotesPage: React.FC = () => {
       confirmLabel: `Ya, Hapus (${selectedNoteIds.length} Catatan)`,
       isDestructive: true,
       onConfirm: () => {
-        deleteMultipleNotes(selectedNoteIds);
-        setSelectedNoteIds([]);
-        if (selectedDetailNote && selectedNoteIds.includes(selectedDetailNote.id)) {
-          setSelectedDetailNote(null);
+        const ok = deleteMultipleNotes(selectedNoteIds);
+        if (ok) {
+          if (selectedDetailNote && selectedNoteIds.includes(selectedDetailNote.id)) {
+            setSelectedDetailNote(null);
+          }
+          setSelectedNoteIds([]);
         }
       },
     });
   };
+
+  React.useEffect(() => {
+    const validOwned = new Set(notes.filter(canModifyNote).map((n) => n.id));
+    setSelectedNoteIds((prev) => {
+      const next = prev.filter((id) => validOwned.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [notes, currentUser.id, currentUser.role]);
 
   // Modals state
   const [isNoteModalOpen, setIsNoteModalOpen] = useState(false);
@@ -327,30 +344,19 @@ export const NotesPage: React.FC = () => {
       </div>
 
       {/* Multidelete Action Bar for Notes */}
-      {selectedNoteIds.length > 0 && (
-        <div className="p-3.5 rounded-2xl bg-[#970747] text-white flex items-center justify-between shadow-md animate-in slide-in-from-top-2">
-          <span className="text-xs font-bold">
-            {selectedNoteIds.length} Catatan terpilih
-          </span>
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => setSelectedNoteIds([])}
-              className="px-3 py-1.5 rounded-xl bg-white/20 hover:bg-white/30 text-white text-xs font-semibold cursor-pointer transition-colors"
-            >
-              Batal Pilihan
-            </button>
-            <button
-              type="button"
-              onClick={handleMultideleteNotes}
-              className="px-4 py-1.5 rounded-xl bg-white text-[#970747] hover:bg-[#F7E5ED] text-xs font-bold flex items-center gap-1.5 shadow-xs cursor-pointer transition-all active:scale-95"
-            >
-              <Trash2 className="w-3.5 h-3.5 text-[#970747]" />
-              <span>Hapus yang Dipilih</span>
-            </button>
-          </div>
-        </div>
-      )}
+      <MultideleteBar
+        selectedCount={selectedNoteIds.length}
+        totalSelectableCount={paginatedNotes.filter(canModifyNote).length}
+        allSelectableSelected={
+          paginatedNotes.filter(canModifyNote).length > 0 &&
+          paginatedNotes.filter(canModifyNote).every((n) => selectedNoteIds.includes(n.id))
+        }
+        onToggleSelectAll={() => handleSelectAllNotes(paginatedNotes)}
+        onClearSelection={() => setSelectedNoteIds([])}
+        onDeleteSelected={handleMultideleteNotes}
+        itemLabel="Catatan"
+        showSelectAllCheckbox
+      />
 
       {/* TABLE ROW VIEW FOR NOTES */}
       <div className="overflow-x-auto rounded-3xl border border-[#E9D8E0] dark:border-[#442E3B] bg-white dark:bg-[#251A20] shadow-2xs">
@@ -361,12 +367,13 @@ export const NotesPage: React.FC = () => {
                 <input
                   type="checkbox"
                   aria-label="Pilih Semua Catatan di Halaman Ini"
+                  disabled={paginatedNotes.filter(canModifyNote).length === 0}
                   checked={
-                    paginatedNotes.length > 0 &&
-                    paginatedNotes.every((n) => selectedNoteIds.includes(n.id))
+                    paginatedNotes.filter(canModifyNote).length > 0 &&
+                    paginatedNotes.filter(canModifyNote).every((n) => selectedNoteIds.includes(n.id))
                   }
                   onChange={() => handleSelectAllNotes(paginatedNotes)}
-                  className="w-4 h-4 rounded text-[#970747] focus:ring-[#970747] border-[#E9D8E0] cursor-pointer"
+                  className="w-4 h-4 rounded text-[#970747] focus:ring-[#970747] border-[#E9D8E0] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                 />
               </th>
               <th className="py-3.5 px-5">Judul Catatan</th>
@@ -411,9 +418,15 @@ export const NotesPage: React.FC = () => {
                     <td className="py-3.5 px-4 text-center" onClick={(e) => e.stopPropagation()}>
                       <input
                         type="checkbox"
+                        disabled={!canModifyNote(note)}
                         checked={isSelected}
                         onChange={() => handleToggleSelectNote(note.id)}
-                        className="w-4 h-4 rounded text-[#970747] focus:ring-[#970747] border-[#E9D8E0] cursor-pointer"
+                        className="w-4 h-4 rounded text-[#970747] focus:ring-[#970747] border-[#E9D8E0] cursor-pointer disabled:opacity-30 disabled:cursor-not-allowed"
+                        title={
+                          canModifyNote(note)
+                            ? 'Pilih catatan'
+                            : 'Catatan milik pengguna lain tidak dapat dihapus'
+                        }
                       />
                     </td>
                     {/* Judul */}

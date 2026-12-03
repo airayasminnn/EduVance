@@ -116,8 +116,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
 
   if (!isOpen) return null;
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const submitTask = async () => {
     if (isSubmittingRef.current || isSaving) return;
 
     setErrorMsg('');
@@ -176,6 +175,11 @@ export const TaskModal: React.FC<TaskModalProps> = ({
     }
   };
 
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await submitTask();
+  };
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#29212A]/50 backdrop-blur-xs animate-in fade-in duration-150">
       <div className="bg-white dark:bg-[#251A20] rounded-3xl max-w-lg w-full shadow-2xl border border-[#E9D8E0] dark:border-[#442E3B] p-6 space-y-5 transform animate-in zoom-in-95 duration-150 max-h-[92vh] overflow-y-auto">
@@ -209,9 +213,20 @@ export const TaskModal: React.FC<TaskModalProps> = ({
         {/* Form */}
         <form onSubmit={handleSubmit} noValidate className="space-y-4 text-xs">
           {errorMsg && (
-            <div className="p-3 rounded-xl bg-[#FDECEF] dark:bg-[#381B23] border border-[#C43D52]/40 text-[#C43D52] dark:text-[#F48797] flex items-start gap-2 font-semibold">
-              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-              <span>{errorMsg}</span>
+            <div className="p-3 rounded-xl bg-[#FDECEF] dark:bg-[#381B23] border border-[#C43D52]/40 text-[#C43D52] dark:text-[#F48797] flex items-start justify-between gap-2 font-semibold">
+              <div className="flex items-start gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>{errorMsg}</span>
+              </div>
+              <button
+                type="button"
+                disabled={isSaving}
+                onClick={submitTask}
+                className="shrink-0 px-2.5 py-1 rounded-lg bg-[#970747] hover:bg-[#7D063B] text-white text-[11px] font-bold inline-flex items-center gap-1 transition-colors disabled:opacity-50 cursor-pointer"
+              >
+                <RefreshCw className={`w-3 h-3 ${isSaving ? 'animate-spin' : ''}`} />
+                <span>Coba Lagi</span>
+              </button>
             </div>
           )}
 
